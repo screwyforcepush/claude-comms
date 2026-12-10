@@ -60,18 +60,11 @@
  *   chat-title <threadId> <title>       Update thread title
  *   attachment-fetch <storageId> --out <path>  Fetch a chat attachment to a local file (password-gated)
  *   attachment-share <threadId> <path>  Attach a local file to the Steward's next reply in the thread
- *
- * Signal Commands:
- *   signals [--limit N]                 List this namespace's most recent signals
- *   signal-sources                      List sources registered to post signals
- *   signal-source-add <name>            Register a source (or rotate its secret); prints the secret once
- *   signal-source-remove <name>         Remove a source; its secret stops working
  */
 
 import { ConvexHttpClient } from "convex/browser";
 import { anyApi } from "convex/server";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { createHash, randomBytes } from "crypto";
 import { basename, dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { HarnessDefaults, HarnessModelEntry, parseHarnessDefaults, resolveJobType, DEFAULT_HARNESS_DEFAULTS } from "./lib/harness-defaults.js";
@@ -201,10 +194,6 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   "chat-title": [],
   [ATTACHMENT_FETCH_COMMAND]: ["out"],
   [ATTACHMENT_SHARE_COMMAND]: ["name"],
-  signals: ["limit"],
-  "signal-sources": [],
-  "signal-source-add": [],
-  "signal-source-remove": [],
 };
 
 function validateFlags(command: string, flags: Record<string, string>) {
@@ -953,86 +942,6 @@ async function shareAttachment(threadId: string, filePath: string, nameOverride?
   });
 }
 
-// Signals — the log of things pushed in from outside, and who may push.
-async function listSignals(limitFlag?: string) {
-  const nsId = await getNamespaceId();
-  const limit = limitFlag ? Number(limitFlag) : undefined;
-  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
-    error("--limit must be a positive integer");
-  }
-  const rows = await client.query(api.signals.list, {
-    password: config.password,
-    namespaceId: nsId,
-    ...(limit ? { limit } : {}),
-  });
-  output(rows.map((r: any) => {
-    let payload: unknown = r.payload;
-    try { payload = JSON.parse(r.payload); } catch { /* not JSON: show as sent */ }
-    return {
-      _id: r._id,
-      source: r.source,
-      createdAt: new Date(r.createdAt).toISOString(),
-      ...(r.dedupeKey ? { dedupeKey: r.dedupeKey } : {}),
-      payload,
-    };
-  }));
-}
-
-async function listSignalSources() {
-  const nsId = await getNamespaceId();
-  const rows = await client.query(api.signals.listSources, {
-    password: config.password,
-    namespaceId: nsId,
-  });
-  output(rows.map((r: any) => ({
-    name: r.name,
-    createdAt: new Date(r.createdAt).toISOString(),
-    secretSetAt: new Date(r.updatedAt).toISOString(),
-  })));
-}
-
-async function addSignalSource(name: string) {
-  // The server refuses these too, but production hides its error text.
-  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(name)) {
-    error("Source name must be 1-64 chars of a-z, 0-9, dot, dash or underscore, starting with a letter or digit");
-  }
-  if (name === "email") {
-    error('"email" is reserved for the engine\'s own inbound mail door');
-  }
-  const nsId = await getNamespaceId();
-  // The secret is made here and only its hash leaves this machine.
-  const secret = `sig_${randomBytes(32).toString("base64url")}`;
-  const secretHash = createHash("sha256").update(secret).digest("hex");
-  const result = await client.mutation(api.signals.registerSource, {
-    password: config.password,
-    namespaceId: nsId,
-    name,
-    secretHash,
-  });
-  const siteUrl = config.convexSiteUrl?.trim() || deriveSiteUrl(config.convexUrl);
-  const url = `${siteUrl ?? "<convex-site-url>"}/signals/in/${encodeURIComponent(config.namespace)}/${name}`;
-  output({
-    ok: true,
-    source: name,
-    rotated: result.rotated,
-    url,
-    secret,
-    note: "The secret is shown once and cannot be read back. Re-run this command to rotate it.",
-    example: `curl -X POST '${url}' -H 'Authorization: Bearer ${secret}' -H 'Idempotency-Key: <optional-event-id>' -d '{"hello":"world"}'`,
-  });
-}
-
-async function removeSignalSource(name: string) {
-  const nsId = await getNamespaceId();
-  const result = await client.mutation(api.signals.removeSource, {
-    password: config.password,
-    namespaceId: nsId,
-    name,
-  });
-  if (!result.removed) error(`No signal source named "${name}" in this namespace`);
-  output({ ok: true, removed: name });
-}
-
 async function fetchAttachment(storageId: string, outPath: string) {
   const siteUrl = config.convexSiteUrl?.trim() || deriveSiteUrl(config.convexUrl);
   if (!siteUrl) {
@@ -1145,13 +1054,6 @@ Attachment Commands:
                                       Fetch a chat attachment to a local file (password-gated)
   attachment-share <threadId> <path> [--name <filename>]
                                       Steward: attach a local file (max 20 MB) to your next reply in the thread
-
-Signal Commands:
-  signals [--limit N]                 List this namespace's most recent signals
-  signal-sources                      List sources registered to post signals
-  signal-source-add <name>            Register a source (or rotate its secret); prints the
-                                      webhook URL and the secret once
-  signal-source-remove <name>         Remove a source; its secret stops working
 
 Environment Variables (auto-injected):
   WORKFLOW_ASSIGNMENT_ID   Default assignment for commands
@@ -1386,24 +1288,6 @@ async function main() {
         if (!positional[1]) error("File path required");
         if (flags.name === "true") error("--name requires a filename");
         await shareAttachment(positional[0], positional[1], flags.name);
-        break;
-
-      case "signals":
-        await listSignals(flags.limit);
-        break;
-
-      case "signal-sources":
-        await listSignalSources();
-        break;
-
-      case "signal-source-add":
-        if (!positional[0]) error("Source name required");
-        await addSignalSource(positional[0]);
-        break;
-
-      case "signal-source-remove":
-        if (!positional[0]) error("Source name required");
-        await removeSignalSource(positional[0]);
         break;
 
       default:

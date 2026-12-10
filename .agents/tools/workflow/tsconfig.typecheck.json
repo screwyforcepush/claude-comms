@@ -11,5 +11,5 @@
     "types": ["node"],
     "typeRoots": ["../../../workflow-engine/node_modules/@types"]
   },
-  "include": ["*.ts", "lib/*.ts", "introspection/*.ts"]
+  "include": ["*.ts", "lib/*.ts", "introspection/*.ts", "signals/*.ts"]
 }
