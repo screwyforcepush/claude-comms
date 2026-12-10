@@ -230,3 +230,99 @@ export async function secretMatches(presented: string | null, storedHash: string
   if (!presented) return false;
   return constantTimeEqual(await sha256Hex(presented), storedHash);
 }
+
+// ── Triage: one wake per burst ──────────────────────────────────────────────
+// @see docs/project/spec/mental-model.md#mm-signals
+// Arrivals open a collecting batch per namespace. It is handed to the runner
+// once arrivals go quiet, or once the first arrival has waited long enough,
+// and a namespace has one batch out at a time.
+
+/** No new signal for this long and the batch is handed over. */
+export const TRIAGE_QUIET_MS = 60_000;
+/** A steady trickle cannot hold the first signal back longer than this. */
+export const TRIAGE_MAX_WAIT_MS = 5 * 60_000;
+export const TRIAGE_BATCH_MAX_SIGNALS = 25;
+/** Payload characters one batch may carry, so reading it stays inside a transaction. */
+export const TRIAGE_BATCH_MAX_CHARS = 3_000_000;
+/** Runs a signal may ride in before it is marked failed; stops a poison payload looping. */
+export const TRIAGE_MAX_ATTEMPTS = 2;
+export const TRIAGE_NOTE_MAX_CHARS = 4_000;
+export const TRIAGE_EXCERPT_CHARS = 1_200;
+
+export type TriageState = "pending" | "batched" | "noted" | "failed";
+
+/** When a collecting batch is due: quiet since the last arrival, or the first has waited the maximum. */
+export function settleDueAt(firstSignalAt: number, lastSignalAt: number): number {
+  return Math.min(lastSignalAt + TRIAGE_QUIET_MS, firstSignalAt + TRIAGE_MAX_WAIT_MS);
+}
+
+/**
+ * How many of the waiting signals (oldest first, by payload length) ride in
+ * the next batch. Always at least one, so an oversized signal is not stranded.
+ */
+export function batchTake(payloadLengths: number[]): number {
+  let chars = 0;
+  let taken = 0;
+  for (const length of payloadLengths) {
+    if (taken >= TRIAGE_BATCH_MAX_SIGNALS) break;
+    if (taken > 0 && chars + length > TRIAGE_BATCH_MAX_CHARS) break;
+    chars += length;
+    taken++;
+  }
+  return taken;
+}
+
+/** Where a signal that rode in a finished run and got no note goes next. */
+export function unnotedAfterRun(attempts: number): TriageState {
+  return attempts >= TRIAGE_MAX_ATTEMPTS ? "failed" : "pending";
+}
+
+export interface SignalDigest {
+  id: string;
+  source: string;
+  receivedAt: number;
+  /** What the triage prompt shows of the signal; the full row is one command away. */
+  summary: string;
+}
+
+function excerpt(label: string, text: string): string {
+  if (text.length <= TRIAGE_EXCERPT_CHARS) return `${label}:\n${text}`;
+  return `${label} (first ${TRIAGE_EXCERPT_CHARS} of ${text.length} characters):\n${text.slice(0, TRIAGE_EXCERPT_CHARS)}`;
+}
+
+function kilobytes(size: number): string {
+  return size >= 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`;
+}
+
+/**
+ * The first-glance view of a signal. Mail shows who, what and which files;
+ * anything else shows the opening of the payload as sent.
+ */
+export function signalDigest(signal: { _id: string; source: string; payload: string; createdAt: number }): SignalDigest {
+  const base = { id: signal._id, source: signal.source, receivedAt: signal.createdAt };
+  let mail: Partial<EmailSignalPayload> | null = null;
+  if (signal.source === "email") {
+    try {
+      const parsed = JSON.parse(signal.payload);
+      if (parsed && typeof parsed === "object") mail = parsed;
+    } catch {
+      mail = null;
+    }
+  }
+  if (!mail) return { ...base, summary: excerpt("Payload", signal.payload) };
+
+  const lines = [`From: ${mail.fromHeader || mail.from || "(unknown)"}`, `Subject: ${mail.subject || "(none)"}`];
+  const attachments = Array.isArray(mail.attachments) ? mail.attachments : [];
+  if (attachments.length > 0) {
+    lines.push(`Attachments (${attachments.length}):`);
+    for (const a of attachments) {
+      const facts = [a.contentType, typeof a.size === "number" ? kilobytes(a.size) : undefined]
+        .filter(Boolean)
+        .join(", ");
+      lines.push(`  - ${a.filename || "(unnamed)"}${facts ? ` (${facts})` : ""}, attachment id ${a.id}`);
+    }
+  }
+  const body = mail.text ?? mail.html ?? "";
+  lines.push(body ? excerpt(mail.text ? "Body" : "Body (HTML)", body) : "Body: (empty)");
+  return { ...base, summary: lines.join("\n") };
+}

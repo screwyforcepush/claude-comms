@@ -299,9 +299,50 @@ export default defineSchema({
     payload: v.string(), // JSON, shape owned by the source
     dedupeKey: v.optional(v.string()), // source's own id for the event; retries log once
     createdAt: v.number(),
+    // Triage: where the signal stands with the first look, and what the look
+    // made of it. Absent on rows logged before triage existed; those never ride.
+    // @see docs/project/spec/mental-model.md#mm-signals
+    triage: v.optional(v.union(
+      v.literal("pending"), // waiting for a batch
+      v.literal("batched"), // riding in a batch that has not finished
+      v.literal("noted"),
+      v.literal("failed") // rode its allowed runs and got no note
+    )),
+    batchId: v.optional(v.id("signalBatches")), // the last batch it rode in
+    triageAttempts: v.optional(v.number()),
+    note: v.optional(v.string()), // the first glance, written by the triage agent
+    notedAt: v.optional(v.number()),
   })
     .index("by_namespace_created", ["namespaceId", "createdAt"])
-    .index("by_source_dedupe", ["source", "dedupeKey"]),
+    .index("by_source_dedupe", ["source", "dedupeKey"])
+    .index("by_namespace_triage", ["namespaceId", "triage", "createdAt"])
+    .index("by_batch", ["batchId"]),
+
+  // One triage wake: the signals that arrived together, handed to the
+  // namespace's runner as a single run. A namespace has one batch out at a time.
+  signalBatches: defineTable({
+    namespaceId: v.id("namespaces"),
+    status: v.union(
+      v.literal("collecting"), // arrivals still settling, or waiting behind the batch that is out
+      v.literal("ready"), // sealed; the runner may take it
+      v.literal("running"),
+      v.literal("complete"),
+      v.literal("failed")
+    ),
+    firstSignalAt: v.number(),
+    lastSignalAt: v.number(),
+    signalCount: v.optional(v.number()),
+    harness: v.optional(v.union(v.literal("claude"), v.literal("codex"), v.literal("gemini"))),
+    model: v.optional(v.string()),
+    prompt: v.optional(v.string()),
+    result: v.optional(v.string()),
+    startedAt: v.optional(v.number()),
+    completedAt: v.optional(v.number()),
+    toolCallCount: v.optional(v.number()),
+    totalTokens: v.optional(v.number()),
+    createdAt: v.number(),
+  })
+    .index("by_namespace_status", ["namespaceId", "status"]),
 
   // A source a namespace has registered to post signals through the generic
   // door. Only the hash of its secret is kept; the secret is shown once.

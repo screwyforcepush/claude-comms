@@ -469,3 +469,30 @@ export function parseChatContext(contextStr: string): ChatJobContext | null {
 export function isChatJob(job: Job): boolean {
   return job.jobType === "chat" || job.jobType === "product-owner";
 }
+
+// ============================================================================
+// Signal triage
+// ============================================================================
+
+/** A signal as the engine hands it to the runner: the first-glance view. */
+export interface SignalDigest {
+  id: string;
+  source: string;
+  receivedAt: number;
+  summary: string;
+}
+
+/**
+ * The prompt for one triage wake: every signal in the batch, each under its id.
+ * @see docs/project/spec/mental-model.md#mm-signals
+ */
+export function buildTriagePrompt(namespace: string, signals: SignalDigest[]): string {
+  const blocks = signals.map(
+    (s, i) =>
+      `### ${i + 1}. Signal ${s.id}\nSource: ${s.source}\nReceived: ${new Date(s.receivedAt).toISOString()}\n${s.summary}`
+  );
+  return loadTemplate("triage")
+    .replace(/\{\{NAMESPACE\}\}/g, () => namespace)
+    .replace(/\{\{COUNT\}\}/g, () => (signals.length === 1 ? "1 signal" : `${signals.length} signals`))
+    .replace(/\{\{SIGNALS\}\}/g, () => blocks.join("\n\n---\n\n"));
+}

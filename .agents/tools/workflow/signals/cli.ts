@@ -10,6 +10,11 @@
  *
  * Commands:
  *   log [--limit N]          List this namespace's most recent signals
+ *   show <signalId>          One signal in full, with its triage note
+ *   note <signalId> <text> | --file <path|->
+ *                            Write the first-glance note onto a signal
+ *   attachment <signalId> <attachmentId> --out <path>
+ *                            Download one of a mail's attachments
  *   sources                  List sources registered to post signals
  *   source-add <name>        Register a source (or rotate its secret); prints the
  *                            webhook URL and the secret once
@@ -19,8 +24,8 @@
 import { ConvexHttpClient } from "convex/browser";
 import { anyApi } from "convex/server";
 import { createHash, randomBytes } from "crypto";
-import { readFileSync } from "fs";
-import { dirname, join } from "path";
+import { mkdirSync, readFileSync, writeFileSync } from "fs";
+import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { deriveSiteUrl } from "../lib/attachments.js";
 
@@ -41,6 +46,16 @@ const USAGE = `Signals CLI
 
 Commands:
   log [--limit N]          List this namespace's most recent signals
+  show <signalId>          One signal in full, with its triage note
+  note <signalId> <text>   Write the first-glance note onto a signal
+  note <signalId> --file <path|->
+                           Same, reading the note from a file, or stdin with "-":
+                             note <signalId> --file - <<'NOTE'
+                             ...
+                             NOTE
+  attachment <signalId> <attachmentId> --out <path>
+                           Download one of a mail's attachments. Attachment ids
+                           are listed on the signal (see show).
   sources                  List sources registered to post signals
   source-add <name>        Register a source (or rotate its secret); prints the
                            webhook URL and the secret once
@@ -76,17 +91,77 @@ async function log(limitArg?: string) {
     namespaceId: await getNamespaceId(),
     ...(limit ? { limit } : {}),
   });
-  output(rows.map((r: any) => {
-    let payload: unknown = r.payload;
-    try { payload = JSON.parse(r.payload); } catch { /* not JSON: show as sent */ }
-    return {
-      _id: r._id,
-      source: r.source,
-      createdAt: new Date(r.createdAt).toISOString(),
-      ...(r.dedupeKey ? { dedupeKey: r.dedupeKey } : {}),
-      payload,
-    };
-  }));
+  output(rows.map(present));
+}
+
+function present(r: any) {
+  let payload: unknown = r.payload;
+  try { payload = JSON.parse(r.payload); } catch { /* not JSON: show as sent */ }
+  return {
+    _id: r._id,
+    source: r.source,
+    createdAt: new Date(r.createdAt).toISOString(),
+    ...(r.dedupeKey ? { dedupeKey: r.dedupeKey } : {}),
+    ...(r.triage ? { triage: r.triage } : {}),
+    ...(r.note ? { note: r.note, notedAt: new Date(r.notedAt).toISOString() } : {}),
+    payload,
+  };
+}
+
+async function show(id: string) {
+  const row = await client.query(api.signals.get, {
+    password: config.password,
+    namespaceId: await getNamespaceId(),
+    id,
+  });
+  if (!row) error(`No signal ${id} in this namespace. "log" lists recent signal ids.`);
+  output(present(row));
+}
+
+async function note(id: string, rest: string[]) {
+  let text: string;
+  if (rest[0] === "--file") {
+    if (!rest[1] || rest.length !== 2) error("Usage: note <signalId> --file <path|->");
+    try {
+      text = readFileSync(rest[1] === "-" ? 0 : rest[1], "utf-8");
+    } catch (e) {
+      error(`Could not read the note from ${rest[1]}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  } else {
+    text = rest.join(" ");
+  }
+  if (!text.trim()) error("The note is empty. Usage: note <signalId> <text> | --file <path|->");
+  const result = await client.mutation(api.signals.note, {
+    password: config.password,
+    namespaceId: await getNamespaceId(),
+    id,
+    note: text,
+  });
+  if (!result.ok) error(result.error);
+  output({ ok: true, noted: id });
+}
+
+async function attachment(id: string, attachmentId: string, outPath: string) {
+  const link = await client.action(api.signals.attachmentLink, {
+    password: config.password,
+    namespaceId: await getNamespaceId(),
+    id,
+    attachmentId,
+  });
+  if (!link.ok) error(link.error);
+  const res = await fetch(link.downloadUrl);
+  if (!res.ok) error(`Download failed (HTTP ${res.status}). Run the command again for a fresh link.`);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  const path = resolve(outPath);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, bytes);
+  output({
+    ok: true,
+    path,
+    filename: link.filename,
+    ...(link.contentType ? { contentType: link.contentType } : {}),
+    size: bytes.length,
+  });
 }
 
 async function sources() {
@@ -156,6 +231,20 @@ async function main() {
         await log(rest[1]);
         break;
       }
+      case "show":
+        if (!rest[0] || rest.length !== 1) error("Usage: show <signalId>");
+        await show(rest[0]);
+        break;
+      case "note":
+        if (!rest[0]) error("Usage: note <signalId> <text> | --file <path|->");
+        await note(rest[0], rest.slice(1));
+        break;
+      case "attachment":
+        if (rest.length !== 4 || rest[2] !== "--out") {
+          error("Usage: attachment <signalId> <attachmentId> --out <path>");
+        }
+        await attachment(rest[0], rest[1], rest[3]);
+        break;
       case "sources":
         await sources();
         break;

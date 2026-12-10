@@ -15,7 +15,16 @@ import {
   parseSignalPath,
   secretMatches,
   sha256Hex,
+  TRIAGE_BATCH_MAX_CHARS,
+  TRIAGE_BATCH_MAX_SIGNALS,
+  TRIAGE_EXCERPT_CHARS,
+  TRIAGE_MAX_WAIT_MS,
+  TRIAGE_QUIET_MS,
+  batchTake,
+  settleDueAt,
+  signalDigest,
   sourceNameRefusal,
+  unnotedAfterRun,
   verifySvixSignature,
 } from "./signals";
 
@@ -187,5 +196,78 @@ describe("generic door", () => {
     assert.ok(sourceNameRefusal("Kanban Board"));
     assert.ok(sourceNameRefusal("a/b"));
     assert.ok(sourceNameRefusal(""));
+  });
+});
+
+describe("triage batching", () => {
+  it("a new arrival restarts the quiet window", () => {
+    assert.strictEqual(settleDueAt(1_000, 1_000), 1_000 + TRIAGE_QUIET_MS);
+    assert.strictEqual(settleDueAt(1_000, 31_000), 31_000 + TRIAGE_QUIET_MS);
+  });
+
+  it("a steady trickle cannot hold the first signal past the maximum wait", () => {
+    const first = 1_000;
+    const last = first + TRIAGE_MAX_WAIT_MS - 1_000;
+    assert.strictEqual(settleDueAt(first, last), first + TRIAGE_MAX_WAIT_MS);
+  });
+
+  it("a batch stops at the signal cap and leaves the rest waiting", () => {
+    assert.strictEqual(batchTake(new Array(TRIAGE_BATCH_MAX_SIGNALS + 10).fill(100)), TRIAGE_BATCH_MAX_SIGNALS);
+  });
+
+  it("a batch stops before its payloads outgrow the size budget", () => {
+    const big = TRIAGE_BATCH_MAX_CHARS / 2;
+    assert.strictEqual(batchTake([big, big, 1]), 2);
+  });
+
+  it("an oversized signal still rides alone", () => {
+    assert.strictEqual(batchTake([TRIAGE_BATCH_MAX_CHARS + 1, 10]), 1);
+  });
+
+  it("an unnoted signal gets one more run, then is marked failed", () => {
+    assert.strictEqual(unnotedAfterRun(1), "pending");
+    assert.strictEqual(unnotedAfterRun(2), "failed");
+  });
+});
+
+describe("signal digest", () => {
+  const row = (source: string, payload: string) => ({ _id: "sig1", source, payload, createdAt: 5 });
+
+  it("mail shows sender, subject, each attachment with its id, and the body", () => {
+    const digest = signalDigest(row("email", JSON.stringify({
+      emailId: "e1",
+      from: "a@example.com",
+      subject: "Feed is down",
+      text: "Nothing since 9am.",
+      attachments: [{ id: "att-1", filename: "log.pdf", contentType: "application/pdf", size: 438 * 1024 }],
+    })));
+    assert.strictEqual(digest.id, "sig1");
+    assert.strictEqual(
+      digest.summary,
+      [
+        "From: a@example.com",
+        "Subject: Feed is down",
+        "Attachments (1):",
+        "  - log.pdf (application/pdf, 438 KB), attachment id att-1",
+        "Body:",
+        "Nothing since 9am.",
+      ].join("\n")
+    );
+  });
+
+  it("a long body is cut to an excerpt that says how much was left out", () => {
+    const text = "x".repeat(TRIAGE_EXCERPT_CHARS + 500);
+    const { summary } = signalDigest(row("email", JSON.stringify({ from: "a@b.c", subject: "s", text, attachments: [] })));
+    assert.ok(summary.includes(`Body (first ${TRIAGE_EXCERPT_CHARS} of ${text.length} characters):`));
+    assert.ok(summary.endsWith("x".repeat(TRIAGE_EXCERPT_CHARS)));
+    assert.ok(!summary.endsWith("x".repeat(TRIAGE_EXCERPT_CHARS + 1)));
+  });
+
+  it("a webhook payload is shown as sent, JSON or not", () => {
+    assert.strictEqual(signalDigest(row("kanban", "card moved")).summary, "Payload:\ncard moved");
+  });
+
+  it("an email row whose payload is not JSON falls back to the raw payload", () => {
+    assert.strictEqual(signalDigest(row("email", "not json")).summary, "Payload:\nnot json");
   });
 });

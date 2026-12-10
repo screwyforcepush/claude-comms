@@ -32,6 +32,8 @@ import {
   AccumulatedJobResult,
   buildPrompt,
   buildChatPrompt,
+  buildTriagePrompt,
+  SignalDigest,
   parseChatContext,
   isChatJob,
   determinePromptType,
@@ -159,6 +161,7 @@ let client: ConvexClient | null = null;
 let unsubscribeJobs: (() => void) | null = null;
 let unsubscribeChatJobs: (() => void) | null = null;
 let unsubscribeHitList: (() => void) | null = null;
+let unsubscribeSignalBatches: (() => void) | null = null;
 
 // Track jobs killed by user (for "Killed by user" reason in onFail)
 const killedJobIds = new Set<string>();
@@ -1040,6 +1043,78 @@ async function processChatQueue(readyChatJobs: ReadyChatJob[]): Promise<void> {
   }
 }
 
+// Signal triage: one run per sealed batch, outside threads and assignments.
+// @see docs/project/spec/mental-model.md#mm-signals
+interface ReadySignalBatch {
+  batch: { _id: string; harness: Harness; model?: string };
+  signals: SignalDigest[];
+}
+
+// The engine fails a run it has not heard back from; give it the runner's own
+// max duration plus slack, so the runner's verdict always arrives first.
+const TRIAGE_LEASE_SLACK_MS = 5 * 60 * 1000;
+
+async function executeTriageBatch({ batch, signals }: ReadySignalBatch): Promise<void> {
+  const batchId = batch._id;
+  const prompt = buildTriagePrompt(config.namespace, signals);
+
+  const { started } = await client!.mutation(api.signals.startBatch, {
+    password: config.password,
+    id: batchId,
+    prompt,
+    leaseMs: config.timeoutMs + TRIAGE_LEASE_SLACK_MS,
+  });
+  if (!started) return;
+  console.log(`[${batchId}] Starting triage of ${signals.length} signal(s) (${batch.harness})`);
+
+  const metrics = createMetricsState();
+  const report = async (outcome: "completeBatch" | "failBatch", result: string): Promise<void> => {
+    try {
+      await client!.mutation(api.signals[outcome], {
+        password: config.password,
+        id: batchId,
+        result,
+        toolCallCount: metrics.toolCallCount,
+        totalTokens: metrics.totalTokens ?? undefined,
+      });
+    } catch (e) {
+      console.error(`[${batchId}] Failed to report triage ${outcome}:`, e);
+    }
+  };
+
+  executor.execute(
+    {
+      jobId: batchId,
+      harness: batch.harness,
+      prompt,
+      model: batch.model || undefined,
+      // Unattended like a crew: a provider blip is retried in-process.
+      retryWatchdogMaxWaitMs: CREW_RETRY_WATCHDOG_MAX_WAIT_MS,
+      env: {
+        WORKFLOW_SIGNAL_BATCH_ID: batchId,
+        // Triage reads outsider text; it must not write into the Steward's memory.
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+      },
+    },
+    {
+      onEvent: (event) => recordMetricsEvent(batch.harness, event, metrics),
+      onComplete: (result) => void report("completeBatch", result),
+      onFail: (reason, partialResult) => void report("failBatch", partialResult || reason),
+      onTimeout: (partialResult, _sessionId, reason) =>
+        void report("failBatch", `${describeTimeout(reason)}. Partial result:\n${partialResult}`),
+    }
+  );
+}
+
+async function processSignalBatches(ready: ReadySignalBatch[]): Promise<void> {
+  for (const entry of ready) {
+    if (executor.isTracking(entry.batch._id)) continue;
+    executeTriageBatch(entry).catch((e) => {
+      console.error(`Error executing triage batch ${entry.batch._id}:`, e);
+    });
+  }
+}
+
 // Kill handler - processes hit list from Convex subscription
 function processHitList(hitList: { jobIds: string[]; chatJobIds: string[] }): void {
   const allIds = [...hitList.jobIds, ...hitList.chatJobIds];
@@ -1289,6 +1364,24 @@ async function startRunner() {
       console.error("Hit list subscription error:", error);
     }
   );
+
+  // Subscribe to sealed signal batches. An engine deploy that predates signal
+  // triage has no such query: log it and carry on with everything else.
+  unsubscribeSignalBatches = client.onUpdate(
+    api.signals.readyBatches,
+    { password: config.password, namespaceId },
+    (ready: ReadySignalBatch[]) => {
+      if (ready.length > 0) {
+        console.log(`Signal queue update: ${ready.length} ready batch(es)`);
+      }
+      processSignalBatches(ready).catch((e) => {
+        console.error("Error processing signal batches:", e);
+      });
+    },
+    (error: Error) => {
+      console.error("Signal batches subscription error:", error);
+    }
+  );
 }
 
 function cleanup() {
@@ -1298,6 +1391,8 @@ function cleanup() {
   unsubscribeChatJobs = null;
   unsubscribeHitList?.();
   unsubscribeHitList = null;
+  unsubscribeSignalBatches?.();
+  unsubscribeSignalBatches = null;
 
   // Kill all active jobs via executor
   executor.killAll();
