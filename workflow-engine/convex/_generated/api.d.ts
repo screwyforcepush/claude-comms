@@ -23,12 +23,14 @@ import type * as lib_handover from "../lib/handover.js";
 import type * as lib_harnessDefaults from "../lib/harnessDefaults.js";
 import type * as lib_jobPrompts from "../lib/jobPrompts.js";
 import type * as lib_notificationFeed from "../lib/notificationFeed.js";
+import type * as lib_signals from "../lib/signals.js";
 import type * as namespaces from "../namespaces.js";
 import type * as notifications from "../notifications.js";
 import type * as reflections from "../reflections.js";
 import type * as reflectionsV2 from "../reflectionsV2.js";
 import type * as scheduler from "../scheduler.js";
 import type * as settings from "../settings.js";
+import type * as signals from "../signals.js";
 
 import type {
   ApiFromModules,
@@ -52,12 +54,14 @@ declare const fullApi: ApiFromModules<{
   "lib/harnessDefaults": typeof lib_harnessDefaults;
   "lib/jobPrompts": typeof lib_jobPrompts;
   "lib/notificationFeed": typeof lib_notificationFeed;
+  "lib/signals": typeof lib_signals;
   namespaces: typeof namespaces;
   notifications: typeof notifications;
   reflections: typeof reflections;
   reflectionsV2: typeof reflectionsV2;
   scheduler: typeof scheduler;
   settings: typeof settings;
+  signals: typeof signals;
 }>;
 
 /**

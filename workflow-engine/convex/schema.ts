@@ -290,6 +290,19 @@ export default defineSchema({
       searchField: "content",
     }),
 
+  // Signals — a log of things that happened in the world and were pushed in
+  // through one of the engine's doors (e.g. an inbound email). Nobody in the
+  // machine authored the payload; it is kept verbatim as a JSON string.
+  signals: defineTable({
+    namespaceId: v.id("namespaces"),
+    source: v.string(), // which door/kind, e.g. "email"
+    payload: v.string(), // JSON, shape owned by the source
+    dedupeKey: v.optional(v.string()), // source's own id for the event; retries log once
+    createdAt: v.number(),
+  })
+    .index("by_namespace_created", ["namespaceId", "createdAt"])
+    .index("by_source_dedupe", ["source", "dedupeKey"]),
+
   // Lightweight peer comms for hand-cranked agent batches.
   // groupId is a capability-style string passed in the prompt; position is
   // monotonic within the group and lets agents poll without registration.

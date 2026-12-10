@@ -1,0 +1,178 @@
+/**
+ * Signal door — pure decisions.
+ *
+ * A signal is something that happened in the world and was pushed into the
+ * engine by a source nobody in the machine authored. These helpers decide who
+ * may post, which namespace a mail belongs to, and what is kept on the log line.
+ */
+
+/** Svix rejects anything older or newer than five minutes; so do we. */
+const SVIX_TOLERANCE_MS = 5 * 60 * 1000;
+
+/** Per-body cap: one mail must fit a Convex document (1 MiB) with room to spare. */
+export const EMAIL_BODY_MAX_CHARS = 200_000;
+
+export interface SvixVerifyInput {
+  /** Signing secret as issued, `whsec_<base64>` */
+  secret: string;
+  id: string | null;
+  timestamp: string | null;
+  signature: string | null;
+  /** The raw request body, byte-for-byte as received */
+  body: string;
+  nowMs: number;
+}
+
+/**
+ * Verify a Svix-signed webhook (the scheme Resend signs with).
+ * HMAC-SHA256 over `${id}.${timestamp}.${body}`, keyed by the base64-decoded secret.
+ */
+export async function verifySvixSignature(input: SvixVerifyInput): Promise<boolean> {
+  const { secret, id, timestamp, signature, body, nowMs } = input;
+  if (!secret || !id || !timestamp || !signature) return false;
+
+  const seconds = Number(timestamp);
+  if (!Number.isFinite(seconds)) return false;
+  if (Math.abs(nowMs - seconds * 1000) > SVIX_TOLERANCE_MS) return false;
+
+  let keyBytes: Uint8Array;
+  try {
+    keyBytes = base64ToBytes(secret.startsWith("whsec_") ? secret.slice(6) : secret);
+  } catch {
+    return false;
+  }
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes.buffer as ArrayBuffer,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const mac = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(`${id}.${timestamp}.${body}`)
+  );
+  const expected = bytesToBase64(new Uint8Array(mac));
+
+  let matched = false;
+  for (const candidate of signature.split(" ")) {
+    const [version, value] = candidate.split(",");
+    if (version !== "v1" || !value) continue;
+    if (constantTimeEqual(value, expected)) matched = true;
+  }
+  return matched;
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+/**
+ * Namespace names a mail is addressed to: the local part of every address at
+ * the receiving domain, lowercased, plus-suffix dropped, in order, deduped.
+ * One receiving domain serves every namespace; the local part is the routing key.
+ */
+export function namespaceCandidates(addresses: string[], receivingDomain: string): string[] {
+  const domain = receivingDomain.trim().toLowerCase();
+  const out: string[] = [];
+  for (const raw of addresses) {
+    if (typeof raw !== "string") continue;
+    const angled = raw.match(/<([^>]+)>/);
+    const address = (angled ? angled[1] : raw).trim().toLowerCase();
+    const at = address.lastIndexOf("@");
+    if (at <= 0) continue;
+    if (address.slice(at + 1) !== domain) continue;
+    const local = address.slice(0, at).split("+")[0];
+    if (local && !out.includes(local)) out.push(local);
+  }
+  return out;
+}
+
+export interface EmailSignalPayload {
+  /** Pointer back to the source: the provider's id for this mail */
+  emailId: string;
+  messageId?: string;
+  from: string;
+  fromHeader?: string;
+  to: string[];
+  cc?: string[];
+  receivedFor?: string[];
+  subject: string;
+  text?: string;
+  /** Kept only when the mail has no text part */
+  html?: string;
+  truncated?: boolean;
+  authentication?: { spf?: string; dkim?: string; dmarc?: string };
+  attachments: { id: string; filename?: string; contentType?: string; size?: number }[];
+}
+
+/**
+ * What of an email is kept on the log line. The webhook event carries the
+ * envelope; the fetched email carries the body. The mail itself stays with the
+ * provider — attachments ride as metadata, and no signed download link is kept.
+ */
+export function buildEmailPayload(event: any, email: any): EmailSignalPayload {
+  const e = event ?? {};
+  const m = email ?? {};
+  let truncated = false;
+  const cap = (s: unknown): string | undefined => {
+    if (typeof s !== "string" || s.length === 0) return undefined;
+    if (s.length <= EMAIL_BODY_MAX_CHARS) return s;
+    truncated = true;
+    return s.slice(0, EMAIL_BODY_MAX_CHARS);
+  };
+  const list = (x: unknown): string[] | undefined =>
+    Array.isArray(x) && x.length > 0 ? x.filter((a) => typeof a === "string") : undefined;
+
+  const text = cap(m.text);
+  const html = text === undefined ? cap(m.html) : undefined;
+  const auth = m.authentication;
+  const attachments = Array.isArray(m.attachments) && m.attachments.length > 0
+    ? m.attachments
+    : Array.isArray(e.attachments) ? e.attachments : [];
+  const fromHeader = typeof m.headers?.from === "string" ? m.headers.from : undefined;
+
+  const payload: EmailSignalPayload = {
+    emailId: String(e.email_id ?? m.id ?? ""),
+    messageId: e.message_id ?? m.message_id ?? undefined,
+    from: String(e.from ?? m.from ?? ""),
+    ...(fromHeader ? { fromHeader } : {}),
+    to: list(e.to) ?? list(m.to) ?? [],
+    ...(list(e.cc) ?? list(m.cc) ? { cc: list(e.cc) ?? list(m.cc) } : {}),
+    ...(list(e.received_for) ?? list(m.received_for)
+      ? { receivedFor: list(e.received_for) ?? list(m.received_for) }
+      : {}),
+    subject: String(e.subject ?? m.subject ?? ""),
+    ...(text !== undefined ? { text } : {}),
+    ...(html !== undefined ? { html } : {}),
+    ...(auth && typeof auth === "object"
+      ? { authentication: { spf: auth.spf, dkim: auth.dkim, dmarc: auth.dmarc } }
+      : {}),
+    attachments: attachments.map((a: any) => ({
+      id: String(a.id ?? ""),
+      ...(a.filename ? { filename: a.filename } : {}),
+      ...(a.content_type ? { contentType: a.content_type } : {}),
+      ...(typeof a.size === "number" ? { size: a.size } : {}),
+    })),
+  };
+  if (truncated) payload.truncated = true;
+  return payload;
+}
