@@ -3,8 +3,12 @@ import { Id } from "./_generated/dataModel";
 import { httpAction } from "./_generated/server";
 import { internal } from "./_generated/api";
 import {
+  SIGNAL_IN_ROUTE_PREFIX,
+  SIGNAL_PAYLOAD_MAX_BYTES,
   buildEmailPayload,
   namespaceCandidates,
+  parseSignalPath,
+  secretMatches,
   verifySvixSignature,
 } from "./lib/signals";
 import {
@@ -158,6 +162,47 @@ http.route({
   path: RESEND_SIGNAL_ROUTE,
   method: "POST",
   handler: postResendSignal,
+});
+
+// Signal door: generic. A source the namespace registered posts any body to
+// /signals/in/<namespace>/<source> with its own secret as a bearer token. The
+// body is logged verbatim. An unknown namespace, an unknown source and a wrong
+// secret all answer the same, so the door reveals nothing about what exists.
+const postSignal = httpAction(async (ctx, request) => {
+  const target = parseSignalPath(new URL(request.url).pathname);
+  if (!target) {
+    return textResponse("Bad signal path", 400);
+  }
+
+  const registered = await ctx.runQuery(internal.signals.sourceForDoor, target);
+  const presented = bearerFrom(request.headers.get("Authorization"));
+  // Hash even when nothing is registered, so timing does not tell the cases apart.
+  const admitted = await secretMatches(presented, registered?.secretHash ?? "");
+  if (!registered || !admitted) {
+    return textResponse("Unauthorized", 401);
+  }
+
+  const body = await request.text();
+  if (body.length === 0) {
+    return textResponse("Empty payload", 400);
+  }
+  if (new TextEncoder().encode(body).byteLength > SIGNAL_PAYLOAD_MAX_BYTES) {
+    return textResponse("Payload exceeds the 512 KB signal limit", 413);
+  }
+
+  const result = await ctx.runMutation(internal.signals.record, {
+    namespaceId: registered.namespaceId,
+    source: target.source,
+    payload: body,
+    dedupeKey: request.headers.get("Idempotency-Key") || undefined,
+  });
+  return textResponse(result.duplicate ? "Duplicate" : "Recorded", 200);
+});
+
+http.route({
+  pathPrefix: SIGNAL_IN_ROUTE_PREFIX,
+  method: "POST",
+  handler: postSignal,
 });
 
 export default http;

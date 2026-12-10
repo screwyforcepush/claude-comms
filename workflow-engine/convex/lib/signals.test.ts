@@ -12,6 +12,10 @@ import {
   EMAIL_BODY_MAX_CHARS,
   buildEmailPayload,
   namespaceCandidates,
+  parseSignalPath,
+  secretMatches,
+  sha256Hex,
+  sourceNameRefusal,
   verifySvixSignature,
 } from "./signals";
 
@@ -148,5 +152,40 @@ describe("buildEmailPayload", () => {
   it("never keeps the signed raw-download link", () => {
     const p = buildEmailPayload(event, { text: "t", raw: { download_url: "https://signed", expires_at: "x" } } as any);
     assert.ok(!JSON.stringify(p).includes("https://signed"));
+  });
+});
+
+describe("generic door", () => {
+  it("reads namespace and source from the path", () => {
+    assert.deepStrictEqual(parseSignalPath("/signals/in/claude-comms/kanban"), {
+      namespace: "claude-comms",
+      source: "kanban",
+    });
+  });
+
+  it("refuses any other path shape", () => {
+    assert.strictEqual(parseSignalPath("/signals/in/claude-comms"), null);
+    assert.strictEqual(parseSignalPath("/signals/in/claude-comms/kanban/extra"), null);
+    assert.strictEqual(parseSignalPath("/signals/in//kanban"), null);
+    assert.strictEqual(parseSignalPath("/signals/resend"), null);
+  });
+
+  it("admits only the secret whose hash was registered", async () => {
+    const stored = await sha256Hex("sig_right");
+    assert.strictEqual(await secretMatches("sig_right", stored), true);
+    assert.strictEqual(await secretMatches("sig_wrong", stored), false);
+    assert.strictEqual(await secretMatches(null, stored), false);
+  });
+
+  it("keeps the engine's own email source out of a namespace's hands", () => {
+    assert.ok(sourceNameRefusal("email"));
+  });
+
+  it("accepts a plain source name and refuses one that could not sit in a URL path", () => {
+    assert.strictEqual(sourceNameRefusal("kanban"), null);
+    assert.strictEqual(sourceNameRefusal("prod-errors.v2"), null);
+    assert.ok(sourceNameRefusal("Kanban Board"));
+    assert.ok(sourceNameRefusal("a/b"));
+    assert.ok(sourceNameRefusal(""));
   });
 });

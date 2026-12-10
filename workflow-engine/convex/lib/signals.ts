@@ -65,7 +65,7 @@ export async function verifySvixSignature(input: SvixVerifyInput): Promise<boole
   return matched;
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+export function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
@@ -175,4 +175,58 @@ export function buildEmailPayload(event: any, email: any): EmailSignalPayload {
   };
   if (truncated) payload.truncated = true;
   return payload;
+}
+
+// ── Generic door ────────────────────────────────────────────────────────────
+// Any source a namespace has registered may post to
+// `/signals/in/<namespace>/<source>` with its own secret as a bearer token.
+// The secret can add rows to that one source's log and do nothing else.
+
+export const SIGNAL_IN_ROUTE_PREFIX = "/signals/in/";
+
+/** One signal must fit a Convex document (1 MiB) with room to spare. */
+export const SIGNAL_PAYLOAD_MAX_BYTES = 512 * 1024;
+
+/** Sources the engine's own doors write; a namespace cannot register these. */
+export const RESERVED_SOURCES = ["email"];
+
+const NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/** Why a source name cannot be registered, or null when it can. */
+export function sourceNameRefusal(name: string): string | null {
+  if (!NAME_PATTERN.test(name)) {
+    return "Source name must be 1-64 chars of a-z, 0-9, dot, dash or underscore, starting with a letter or digit";
+  }
+  if (RESERVED_SOURCES.includes(name)) {
+    return `"${name}" is reserved for the engine's own door`;
+  }
+  return null;
+}
+
+/** `/signals/in/<namespace>/<source>` → its two parts, or null for any other shape. */
+export function parseSignalPath(pathname: string): { namespace: string; source: string } | null {
+  if (!pathname.startsWith(SIGNAL_IN_ROUTE_PREFIX)) return null;
+  const parts = pathname.slice(SIGNAL_IN_ROUTE_PREFIX.length).split("/");
+  if (parts.length !== 2) return null;
+  let namespace: string;
+  let source: string;
+  try {
+    namespace = decodeURIComponent(parts[0]);
+    source = decodeURIComponent(parts[1]);
+  } catch {
+    return null;
+  }
+  if (!namespace || !NAME_PATTERN.test(source)) return null;
+  return { namespace, source };
+}
+
+export async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** True when the presented bearer secret hashes to the stored hash. */
+export async function secretMatches(presented: string | null, storedHash: string): Promise<boolean> {
+  if (!presented) return false;
+  return constantTimeEqual(await sha256Hex(presented), storedHash);
 }

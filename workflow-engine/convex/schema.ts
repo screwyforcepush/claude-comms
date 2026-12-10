@@ -303,6 +303,17 @@ export default defineSchema({
     .index("by_namespace_created", ["namespaceId", "createdAt"])
     .index("by_source_dedupe", ["source", "dedupeKey"]),
 
+  // A source a namespace has registered to post signals through the generic
+  // door. Only the hash of its secret is kept; the secret is shown once.
+  signalSources: defineTable({
+    namespaceId: v.id("namespaces"),
+    name: v.string(),
+    secretHash: v.string(), // sha256 hex
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_namespace_name", ["namespaceId", "name"]),
+
   // Lightweight peer comms for hand-cranked agent batches.
   // groupId is a capability-style string passed in the prompt; position is
   // monotonic within the group and lets agents poll without registration.
