@@ -120,7 +120,7 @@ This system is built for a single user (the Product Owner). Security needs are s
 - **No complex auth** — OAuth, sessions, JWTs are overkill for single-user
 
 ### Trust Boundaries
-The system has four entry points with different trust levels:
+The system has five entry points with different trust levels:
 
 | Entry Point | Location | Trust Level | Protection |
 |-------------|----------|-------------|------------|
@@ -128,8 +128,11 @@ The system has four entry points with different trust levels:
 | **Convex Backend** | Cloud | Untrusted | Password on all functions |
 | **Runner** | Local machine | Trusted | Reads password from config |
 | **CLI** | Local machine | Trusted | Reads password from config |
+| **Signal door** | Cloud (public URL) | Authenticated, untrusted by authorship | Per-source secret or the provider's signature; can only add log lines |
 
 The Runner and CLI run on the user's machine — they're inside the perimeter. The password is just to authenticate them to Convex, not to protect them from the user.
+
+The signal door is the one entry point whose content the user did not write. Proving who posted says nothing about who authored what was posted (see §Signals).
 
 ### Why This Matters
 The Runner executes jobs using the user's API tokens (Anthropic, OpenAI, Google). An unprotected Convex backend means anyone with the URL could:
@@ -237,6 +240,18 @@ The user increasingly drives jams by voice — dictating into the phone's chat i
 - **Initiating by voice rides the reply channel — the lobby.** The assistant platform offers no way to *send a new message* to an app by voice today (the old Assistant path is legacy; its successor — **AppFunctions**, apps exposing typed operations directly to the assistant on Android 16 — is publicly documented, but the assistant's use of third-party functions remains a private preview as of 2026-09). What the assistant can do is reply to notifications, so initiation is smuggled through that: a namespace can keep a standing, silent "lobby" notification in the shade, and replying to it spawns a fresh thread instead of continuing one. Standing lobbies are **opt-in per namespace** (toggle beside the namespace's other settings, default off). Live finding: a lobby in *every* namespace over-prices the channel — the shade holds an immortal row per namespace and "read my notifications" voices each lobby as noise on the audio surface. The user arms only the few namespaces they actually initiate into by voice; the shell clears a standing lobby when its toggle flips off, so pruning needs no manual swiping. Live-device finding: the user addresses a reply target by the conversation's *name*, and the assistant resolves it — so the lobby carries its own distinct, speakable name and dictation lands where intended even with live threads from the same namespace on screen. The name is simply **"Lobby"**: namespace identity already rides the sender, so the title needn't repeat it — the layers compose ("the Lobby from claude-comms") rather than duplicate. (Resolved live-device, 2026-09-04: with lobbies from *seven* namespaces standing at once, the assistant still disambiguated the reply target correctly — multiplicity was a noise problem, never a routing one.) The lobby is dismissible but resurrected (swiping it away is a momentary gap, not a loss), and it re-arms after each use. The spawned thread echoes the dictated line as a *silent* card — the user's own words must never alert them (live finding: an alerting echo chimes your own message back at you); the card exists only as the anchor the assistant's response later appends to and alerts on. When the platform's app-tools surface goes public, direct initiation becomes the proper home and the lobby retires.
 - **Notification replies are a mediated channel.** A reply may be pure dictation, or deliberately co-drafted with the phone assistant — a zero-context agent that confidently invents specifics (observed live: asked to pad a reply to 6k characters, it instead *narrated* that padding had occurred). Replies sent through this path therefore carry a short provenance prefix flagging that the text was transcribed/co-drafted with a phone assistant which may introduce transcription errors and has no knowledge of the repo. The Steward weighs oddly-registered content accordingly and confirms surprising instructions before acting. The marker is deliberately lightweight — a caution flag, not a distrust of the channel — and carries no more provenance than the Steward needs.
 - **No third-party push infrastructure — Convex is the only pipe.** The shell does not use FCM/Firebase; it keeps its own live subscription to a notification feed in Convex (the same pipe the whole system already trusts) and posts local native notifications from it. Deliberate trade: a sideloaded personal app on a well-behaved device can just be allowed to keep running (battery-optimization exemption), and "app got killed = reopen it" is the same acceptable-failure posture as "runner down = bigger problems." The background subscription is scoped to the notification feed *only* — the UI's chatty telemetry subscriptions must never run in the background, or the battery cost stops being negligible. Replies ride the same pipe: a dictated reply is a direct Convex mutation from the shell.
+
+## Signals — The Second Way In {#mm-signals}
+
+Everything else in the machine starts with the user writing in a thread. A signal is the other shape: something happens in the world (a mail arrives, a card moves, production misbehaves), nobody asks, and the namespace's own agent takes a first look. The engine is the user's door to all their work, so what knocks on it has to land somewhere the user did not have to be watching.
+
+- **A signal is a log line first.** It is recorded as sent, under a namespace and the source that pushed it, before anything decides what it means. Whatever the machine later makes of it is written back onto that same line, so the log is the one place to read what arrived and what was made of it.
+- **Triage is its own stream, not a chat.** The first look happens outside threads, inside the client's repo, in a lean unit that is not the Steward. A thread is one possible outcome of triage, never the container for it; the Steward appears only when something is worth the user's attention.
+- **A burst is one wake.** Signals arrive in clumps, and fifty mails are far more often one incident than fifty. The engine waits for arrivals to settle, bounded so a trickle cannot postpone the look forever, and hands a namespace one batch at a time.
+- **A signal is evidence, never direction.** Its author is an outsider, and the user remains the only author of direction (§The Machine). A signal may inform what the machine tells the user or a crew; its text is never forwarded as an instruction and never redefines scope.
+- **Triage classifies; the engine acts.** The triage unit reads and judges. Whatever follows from its judgement is done by the engine, so the unit that has just read outsider text is not the one that opens a thread, starts work or answers anyone.
+- **The door is the engine's; the sources are the namespace's.** One generic door serves every namespace, and each namespace registers what may post through it. A source's secret can add lines to that source's log and do nothing else, so the admin password never goes to a third party. The email inbox is the one source the engine provides to everyone.
+- **A source's provider is plumbing.** A client sees a payload on a log line; it never deals with the mail provider or holds its credentials. Bulky content stays with the provider and is fetched through the engine only when the reader judges it worth opening, because most of it is junk: signature banners, tracking images.
 
 ## Non-Goals / Out of Scope
 
