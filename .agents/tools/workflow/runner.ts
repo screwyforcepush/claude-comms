@@ -502,7 +502,7 @@ async function executeJob(
     env.WORKFLOW_ARTIFACTS = assignment.artifacts || "";
     env.WORKFLOW_DECISIONS = assignment.decisions || "";
   }
-  // Auto-memory is the Steward's alone: crews get everything they need from the
+  // Crews run without auto-memory: they get everything they need from the
   // assignment spec, so a crew-side memory read is a context tax and a crew-side
   // write is unsupervised churn. Chat jobs (Steward) keep memory.
   if (!isChat) {
@@ -1090,10 +1090,12 @@ async function executeTriageBatch({ batch, signals }: ReadySignalBatch): Promise
       model: batch.model || undefined,
       // Unattended like a crew: a provider blip is retried in-process.
       retryWatchdogMaxWaitMs: CREW_RETRY_WATCHDOG_MAX_WAIT_MS,
+      // Auto-memory stays on: triage reads the Steward's memory to judge who a
+      // signal is from and whether it matters. Not writing to it is the
+      // template's rule; the harness has no read-only switch.
+      // @see docs/project/spec/mental-model.md#mm-memory-one-writer
       env: {
         WORKFLOW_SIGNAL_BATCH_ID: batchId,
-        // Triage reads outsider text; it must not write into the Steward's memory.
-        CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
       },
     },
     {

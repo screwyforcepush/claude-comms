@@ -50,7 +50,7 @@ curl -X POST 'https://<deployment>.convex.site/signals/in/<namespace>/<source>' 
 Each namespace's runner takes a first look at what arrives. Nothing is set up per namespace.
 
 - **One wake per burst.** After a signal arrives the engine waits for 60 seconds with no further arrivals, or 5 minutes from the first one, then hands the runner one batch of up to 25 signals. A namespace has one batch out at a time; later arrivals wait for the next.
-- **The run** is a `triage` job in the client repo, using the `triage` entry of the namespace's harness config (or its default). It runs like a crew member: no chat thread, no Steward memory. Its prompt is `templates/triage.md`.
+- **The run** is a `triage` job in the client repo, using the `triage` entry of the namespace's harness config (or its default). It runs outside chat threads, like a crew member, but it can read the Steward's memory to judge who a signal is from; its prompt forbids writing to it. Its prompt is `templates/triage.md`.
 - **The note** is the outcome: a first glance written onto each signal's own log line, visible in `log` and `show`.
 - **A signal left without a note** rides in one more run, then is marked `failed`.
 - A namespace whose runner is not running, or predates triage, simply accumulates signals.
