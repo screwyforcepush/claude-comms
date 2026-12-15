@@ -25,13 +25,16 @@ import {
   SIGNAL_VIEW_MAX_LIMIT,
   TRIAGE_NOTE_MAX_CHARS,
   TRIAGE_QUIET_MS,
+  arrivalTriageState,
   awaitsThread,
   batchTake,
   composeEscalationMessage,
   settleDueAt,
   signalDigest,
   signalHeadline,
+  skipSweepTake,
   sourceNameRefusal,
+  triageArmed,
   unnotedAfterRun,
 } from "./lib/signals";
 
@@ -77,15 +80,17 @@ export const record = internalMutation({
       if (existing) return { id: existing._id, duplicate: true };
     }
     const now = Date.now();
+    // The door logs whatever the brake says; only the first look is held back.
+    const armed = triageArmed(await ctx.db.get(args.namespaceId));
     const id = await ctx.db.insert("signals", {
       namespaceId: args.namespaceId,
       source: args.source,
       payload: args.payload,
       dedupeKey: args.dedupeKey,
       createdAt: now,
-      triage: "pending",
+      triage: arrivalTriageState(armed),
     });
-    await noteArrival(ctx, args.namespaceId, now);
+    if (armed) await noteArrival(ctx, args.namespaceId, now);
     return { id, duplicate: false };
   },
 });
@@ -123,6 +128,52 @@ export const list = query({
       }
       if (signal.closedAt !== undefined && !args.includeClosed) continue;
       const { payload, ...row } = signal;
+      rows.push({ ...row, headline: signalHeadline(signal) });
+    }
+    return { rows, cutShort };
+  },
+});
+
+/**
+ * The log as the user reads it in the UI: every recent row, whatever was made
+ * of it, across namespaces unless one is picked. Headlines only; the full row
+ * is `get`.
+ */
+export const listAll = query({
+  args: {
+    password: v.string(),
+    namespaceId: v.optional(v.id("namespaces")),
+    limit: v.optional(v.number()),
+    days: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    requirePassword(args);
+    const limit = Math.min(Math.max(args.limit ?? SIGNAL_VIEW_DEFAULT_LIMIT, 1), SIGNAL_VIEW_MAX_LIMIT);
+    const since = Date.now() - Math.max(args.days ?? SIGNAL_VIEW_DEFAULT_DAYS, 0) * 24 * 60 * 60 * 1000;
+    const namespaceId = args.namespaceId;
+    const newestFirst = namespaceId
+      ? ctx.db
+          .query("signals")
+          .withIndex("by_namespace_created", (q) =>
+            q.eq("namespaceId", namespaceId).gte("createdAt", since)
+          )
+          .order("desc")
+      : ctx.db.query("signals").order("desc");
+    const rows = [];
+    let chars = 0;
+    let cutShort = false;
+    for await (const signal of newestFirst) {
+      if (signal.createdAt < since) break;
+      if (rows.length >= limit) {
+        cutShort = true;
+        break;
+      }
+      chars += signal.payload.length;
+      if (chars > SIGNAL_VIEW_MAX_CHARS && rows.length > 0) {
+        cutShort = true;
+        break;
+      }
+      const { payload, dedupeKey, ...row } = signal;
       rows.push({ ...row, headline: signalHeadline(signal) });
     }
     return { rows, cutShort };
@@ -260,6 +311,13 @@ export const settle = internalMutation({
     const batch = await ctx.db.get(args.batchId);
     if (!batch || batch.status !== "collecting") return;
 
+    // Brake on: nothing is handed over, and what was waiting is skipped.
+    if (!triageArmed(await ctx.db.get(batch.namespaceId))) {
+      await ctx.db.delete(batch._id);
+      await ctx.scheduler.runAfter(0, internal.signals.skipWaiting, { namespaceId: batch.namespaceId });
+      return;
+    }
+
     const now = Date.now();
     const dueAt = settleDueAt(batch.firstSignalAt, batch.lastSignalAt);
     if (now < dueAt) {
@@ -324,6 +382,53 @@ export const settle = internalMutation({
         lastSignalAt: leftover.createdAt,
         createdAt: now,
       });
+    }
+  },
+});
+
+/**
+ * The brake's sweep: every signal still waiting for a first look is marked
+ * skipped, a transaction's worth at a time. A sealed batch no runner has
+ * started is withdrawn; a run already out finishes on its own.
+ */
+export const skipWaiting = internalMutation({
+  args: { namespaceId: v.id("namespaces") },
+  handler: async (ctx, args) => {
+    if (triageArmed(await ctx.db.get(args.namespaceId))) return;
+
+    const sealed = await batchByStatus(ctx, args.namespaceId, "ready");
+    if (sealed) {
+      const riders = await ctx.db
+        .query("signals")
+        .withIndex("by_batch", (q) => q.eq("batchId", sealed._id))
+        .collect();
+      for (const signal of riders) {
+        if (signal.triage === "batched") await ctx.db.patch(signal._id, { triage: "skipped" });
+      }
+      await ctx.db.patch(sealed._id, {
+        status: "failed",
+        completedAt: Date.now(),
+        result: "Triage was switched off before a runner took this batch.",
+      });
+    }
+    const collecting = await batchByStatus(ctx, args.namespaceId, "collecting");
+    if (collecting) await ctx.db.delete(collecting._id);
+
+    const waiting = [];
+    for await (const signal of ctx.db
+      .query("signals")
+      .withIndex("by_namespace_triage", (q) =>
+        q.eq("namespaceId", args.namespaceId).eq("triage", "pending")
+      )) {
+      waiting.push(signal);
+      if (skipSweepTake(waiting.map((s) => s.payload.length)) < waiting.length) break;
+    }
+    const taken = skipSweepTake(waiting.map((s) => s.payload.length));
+    for (const signal of waiting.slice(0, taken)) {
+      await ctx.db.patch(signal._id, { triage: "skipped" });
+    }
+    if (waiting.length > taken) {
+      await ctx.scheduler.runAfter(0, internal.signals.skipWaiting, args);
     }
   },
 });
@@ -560,6 +665,9 @@ async function escalationInFlight(ctx: MutationCtx, namespaceId: Id<"namespaces"
 export const drainEscalations = internalMutation({
   args: { namespaceId: v.id("namespaces") },
   handler: async (ctx, args) => {
+    // Brake on: a yes keeps waiting, and the queue resumes when triage is armed again.
+    const ns = await ctx.db.get(args.namespaceId);
+    if (!triageArmed(ns)) return;
     if (await escalationInFlight(ctx, args.namespaceId)) return;
     const next = await ctx.db
       .query("signals")
@@ -585,7 +693,6 @@ export const drainEscalations = internalMutation({
     await ctx.db.patch(next._id, { claimedBy: threadId, claimedAt: now, escalation: undefined });
     await ctx.db.insert("chatMessages", { threadId, role: "user", content, createdAt: now });
 
-    const ns = await ctx.db.get(args.namespaceId);
     let entry: HarnessModelEntry = DEFAULT_HARNESS_DEFAULTS.default;
     try {
       const defaults = ns?.harnessDefaults

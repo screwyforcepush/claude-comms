@@ -249,7 +249,42 @@ export const TRIAGE_MAX_ATTEMPTS = 2;
 export const TRIAGE_NOTE_MAX_CHARS = 4_000;
 export const TRIAGE_EXCERPT_CHARS = 1_200;
 
-export type TriageState = "pending" | "batched" | "noted" | "failed";
+export type TriageState = "pending" | "batched" | "noted" | "failed" | "skipped";
+
+// ── The brake ───────────────────────────────────────────────────────────────
+// @see docs/project/spec/mental-model.md#mm-signals
+// Triage is armed per namespace and is off until the user arms it. The door
+// logs either way; off stops what the machine does about a signal.
+
+/** Whether a namespace's signals get a first look. Absent means off. */
+export function triageArmed(ns: { signalTriageEnabled?: boolean } | null | undefined): boolean {
+  return ns?.signalTriageEnabled === true;
+}
+
+/**
+ * Where an arrival starts. With the brake on it is skipped for good, never
+ * saved up: switching back on must not triage the backlog that made the user
+ * switch off.
+ */
+export function arrivalTriageState(armed: boolean): TriageState {
+  return armed ? "pending" : "skipped";
+}
+
+/** Rows one sweep marks skipped before handing over to the next, to stay inside a transaction. */
+export const SKIP_SWEEP_MAX_ROWS = 100;
+
+/** How many waiting rows (by payload length) one sweep takes. Always at least one. */
+export function skipSweepTake(payloadLengths: number[]): number {
+  let chars = 0;
+  let taken = 0;
+  for (const length of payloadLengths) {
+    if (taken >= SKIP_SWEEP_MAX_ROWS) break;
+    if (taken > 0 && chars + length > TRIAGE_BATCH_MAX_CHARS) break;
+    chars += length;
+    taken++;
+  }
+  return taken;
+}
 
 /** When a collecting batch is due: quiet since the last arrival, or the first has waited the maximum. */
 export function settleDueAt(firstSignalAt: number, lastSignalAt: number): number {

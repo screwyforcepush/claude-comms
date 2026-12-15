@@ -47,13 +47,15 @@ curl -X POST 'https://<deployment>.convex.site/signals/in/<namespace>/<source>' 
 
 ## Triage
 
-Each namespace's runner takes a first look at what arrives. Nothing is set up per namespace.
+Each namespace's runner takes a first look at what arrives, once triage is switched on for that namespace.
+
+- **The brake.** Triage is off for a namespace until the user switches it on (namespace settings in the UI, "Signal triage"). While it is off the door still logs every signal, but none is triaged and no thread is opened: a signal that arrives, or is still waiting for its first look, is marked `skipped` and stays skipped when triage comes back on. A signal triage had already marked as needing a person keeps waiting and gets its thread once triage is on again.
 
 - **One wake per burst.** After a signal arrives the engine waits for 60 seconds with no further arrivals, or 5 minutes from the first one, then hands the runner one batch of up to 25 signals. A namespace has one batch out at a time; later arrivals wait for the next.
 - **The run** is a `triage` job in the client repo, using the `triage` entry of the namespace's harness config (or its default). It runs outside chat threads, like a crew member, but it can read the Steward's memory to judge who a signal is from; its prompt forbids writing to it. Its prompt is `templates/triage.md`.
 - **The note** is the outcome: a first glance written onto each signal's own log line, visible in `log` and `show`. With every note triage answers one question, yes or no: does this need a person?
 - **A signal left without a note** rides in one more run, then is marked `failed`.
-- A namespace whose runner is not running, or predates triage, simply accumulates signals.
+- A namespace with triage on whose runner is not running, or predates triage, simply accumulates signals.
 
 The triage agent's own commands:
 

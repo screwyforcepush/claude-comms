@@ -30,7 +30,7 @@ export function composeHandoverMessage(topic: string, sourceThreadId: string): s
   }
   return (
     `${focus}\n\n` +
-    `I want to focus on this with you now, but you can read the messages from my other Steward thread ${sourceThreadId} for context. ` +
+    `This is a handover from Steward thread ${sourceThreadId}. Read messages for context. ` +
     `Play back to me your understanding of my intent.`
   );
 }

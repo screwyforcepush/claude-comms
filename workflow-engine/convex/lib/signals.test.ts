@@ -15,6 +15,10 @@ import {
   parseSignalPath,
   secretMatches,
   sha256Hex,
+  SKIP_SWEEP_MAX_ROWS,
+  arrivalTriageState,
+  skipSweepTake,
+  triageArmed,
   TRIAGE_BATCH_MAX_CHARS,
   TRIAGE_BATCH_MAX_SIGNALS,
   TRIAGE_EXCERPT_CHARS,
@@ -272,6 +276,26 @@ describe("signal digest", () => {
 
   it("an email row whose payload is not JSON falls back to the raw payload", () => {
     assert.strictEqual(signalDigest(row("email", "not json")).summary, "Payload:\nnot json");
+  });
+});
+
+describe("the brake", () => {
+  it("triage is off until the namespace is armed", () => {
+    assert.strictEqual(triageArmed({}), false);
+    assert.strictEqual(triageArmed(null), false);
+    assert.strictEqual(triageArmed({ signalTriageEnabled: false }), false);
+    assert.strictEqual(triageArmed({ signalTriageEnabled: true }), true);
+  });
+
+  it("an arrival while off is skipped for good, never saved up for the next switch-on", () => {
+    assert.strictEqual(arrivalTriageState(false), "skipped");
+    assert.strictEqual(arrivalTriageState(true), "pending");
+  });
+
+  it("a sweep of waiting rows stops at its row cap and its size budget, and never takes none", () => {
+    assert.strictEqual(skipSweepTake(new Array(SKIP_SWEEP_MAX_ROWS + 5).fill(10)), SKIP_SWEEP_MAX_ROWS);
+    assert.strictEqual(skipSweepTake([TRIAGE_BATCH_MAX_CHARS - 1, 10, 10]), 1);
+    assert.strictEqual(skipSweepTake([TRIAGE_BATCH_MAX_CHARS * 2, 10]), 1);
   });
 });
 

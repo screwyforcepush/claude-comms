@@ -15,6 +15,8 @@ export function useNamespaceSettings(namespaceId) {
   const [reflectionsError, setReflectionsError] = useState(null);
   const [lobbySaving, setLobbySaving] = useState(false);
   const [lobbyError, setLobbyError] = useState(null);
+  const [signalTriageSaving, setSignalTriageSaving] = useState(false);
+  const [signalTriageError, setSignalTriageError] = useState(null);
 
   const { data: defaults, loading, error } = useQuery(
     namespaceId ? api.namespaces.getHarnessDefaults : null,
@@ -28,6 +30,7 @@ export function useNamespaceSettings(namespaceId) {
   const updateMutation = useMutation(api.namespaces.updateHarnessDefaults);
   const setReflectionsMutation = useMutation(api.namespaces.setReflectionsEnabled);
   const setLobbyMutation = useMutation(api.namespaces.setLobbyEnabled);
+  const setSignalTriageMutation = useMutation(api.namespaces.setSignalTriageEnabled);
 
   const save = useCallback(async (harnessDefaults) => {
     if (!namespaceId) return;
@@ -87,6 +90,23 @@ export function useNamespaceSettings(namespaceId) {
     }
   }, [namespaceId, setLobbyMutation]);
 
+  const setSignalTriageEnabled = useCallback(async (enabled) => {
+    if (!namespaceId) return;
+    setSignalTriageSaving(true);
+    setSignalTriageError(null);
+    try {
+      await setSignalTriageMutation({
+        namespaceId,
+        enabled,
+      });
+    } catch (err) {
+      setSignalTriageError(err.message || 'Failed to update signal triage');
+      throw err;
+    } finally {
+      setSignalTriageSaving(false);
+    }
+  }, [namespaceId, setSignalTriageMutation]);
+
   return {
     defaults,
     namespace,
@@ -105,5 +125,10 @@ export function useNamespaceSettings(namespaceId) {
     lobbySaving,
     lobbyError,
     setLobbyEnabled,
+    // Opt-in (default off): the signals brake
+    signalTriageEnabled: namespace?.signalTriageEnabled === true,
+    signalTriageSaving,
+    signalTriageError,
+    setSignalTriageEnabled,
   };
 }

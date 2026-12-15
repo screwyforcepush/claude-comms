@@ -8,6 +8,7 @@ import { ErrorBoundary } from './components/shared/ErrorBoundary.js';
 import { ConfirmDialogProvider } from './components/shared/ConfirmDialog.js';
 import { ChatPanel } from './components/chat/index.js';
 import { IntrospectionDashboard } from './components/introspection/index.js';
+import { SignalsDashboard } from './components/signals/index.js';
 import { GrainOverlay, ScanlineSweep } from './components/effects/index.js';
 import { LoginGate } from './components/auth/index.js';
 
@@ -92,7 +93,7 @@ function AppLayout() {
     const handlePopState = () => {
       if (consumeOverlayBack()) {
         // An enlarged image was open: back closes it and nothing else.
-      } else if (activeView === 'introspection') {
+      } else if (activeView === 'introspection' || activeView === 'signals') {
         setActiveView('threads');
       } else {
         setMobileBackTrigger(c => c + 1);
@@ -114,11 +115,25 @@ function AppLayout() {
               responsive: responsive,
               onBack: () => setActiveView('threads')
             })
+          : activeView === 'signals'
+          ? React.createElement(SignalsDashboard, {
+              namespaces: namespaces,
+              responsive: responsive,
+              onBack: () => setActiveView('threads'),
+              // The thread list reads ?thread= as it mounts.
+              onOpenThread: (threadId) => {
+                const url = new URL(window.location.href);
+                url.searchParams.set('thread', threadId);
+                history.replaceState(null, '', url);
+                setActiveView('threads');
+              }
+            })
           : React.createElement(ChatPanel, {
               namespaces: namespaces,
               responsive: responsive,
               mobileBackTrigger: mobileBackTrigger,
-              onOpenIntrospection: () => setActiveView('introspection')
+              onOpenIntrospection: () => setActiveView('introspection'),
+              onOpenSignals: () => setActiveView('signals')
             })
       )
     )

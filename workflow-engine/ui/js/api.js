@@ -25,6 +25,7 @@ export const api = {
     updateHarnessDefaults: "namespaces:updateHarnessDefaults",
     setReflectionsEnabled: "namespaces:setReflectionsEnabled",
     setLobbyEnabled: "namespaces:setLobbyEnabled",
+    setSignalTriageEnabled: "namespaces:setSignalTriageEnabled",
   },
 
   // Assignments API
@@ -57,6 +58,12 @@ export const api = {
     recent: "reflectionsV2:recent",
     gaps: "reflectionsV2:gaps",
     countForEngineVersion: "reflectionsV2:countForEngineVersion",
+  },
+
+  // Signals log (read-only page)
+  signals: {
+    listAll: "signals:listAll",
+    get: "signals:get",
   },
 
   // Chat threads API

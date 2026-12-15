@@ -14,7 +14,7 @@ import {
 
 const THREAD = "jh7eaka3ses36pyqhsghak5emh8ggd37";
 const TAIL =
-  `I want to focus on this with you now, but you can read the messages from my other Steward thread ${THREAD} for context. ` +
+  `This is a handover from Steward thread ${THREAD}. Read messages for context. ` +
   `Play back to me your understanding of my intent.`;
 
 describe("composeHandoverMessage", () => {
@@ -25,7 +25,7 @@ describe("composeHandoverMessage", () => {
 
   it("points the new Steward at the source thread id", () => {
     const msg = composeHandoverMessage("anything", THREAD);
-    assert.ok(msg.includes(`Steward thread ${THREAD} for context`));
+    assert.ok(msg.includes(`a handover from Steward thread ${THREAD}.`));
   });
 
   it("asks for the playback of intent (the handshake clause)", () => {

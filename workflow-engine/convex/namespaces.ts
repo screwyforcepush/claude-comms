@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { internal } from "./_generated/api";
 import { mutation, query } from "./_generated/server";
 import { requirePassword } from "./auth";
 import {
@@ -178,5 +179,34 @@ export const setReflectionsEnabled = mutation({
       reflectionsEnabled: args.enabled,
       updatedAt: Date.now(),
     });
+  },
+});
+
+/**
+ * The signals brake. Off: no triage runs and no escalation threads, and what
+ * is waiting for a first look is skipped; the door keeps logging. On: a yes
+ * that was left waiting gets its thread.
+ * @see docs/project/spec/mental-model.md#mm-signals
+ */
+export const setSignalTriageEnabled = mutation({
+  args: {
+    password: v.string(),
+    namespaceId: v.id("namespaces"),
+    enabled: v.boolean(),
+  },
+  handler: async (ctx, args) => {
+    requirePassword(args);
+    const ns = await ctx.db.get(args.namespaceId);
+    if (!ns) throw new Error("Namespace not found");
+
+    await ctx.db.patch(args.namespaceId, {
+      signalTriageEnabled: args.enabled,
+      updatedAt: Date.now(),
+    });
+    await ctx.scheduler.runAfter(
+      0,
+      args.enabled ? internal.signals.drainEscalations : internal.signals.skipWaiting,
+      { namespaceId: args.namespaceId }
+    );
   },
 });

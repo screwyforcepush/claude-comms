@@ -574,6 +574,10 @@ export function NamespaceSettings({
     lobbySaving,
     lobbyError,
     setLobbyEnabled,
+    signalTriageEnabled,
+    signalTriageSaving,
+    signalTriageError,
+    setSignalTriageEnabled,
   } = useNamespaceSettings(namespaceId);
   const [localConfig, setLocalConfig] = useState(null);
   const [dirty, setDirty] = useState(false);
@@ -694,6 +698,14 @@ export function NamespaceSettings({
       // lobbyError is set by the hook
     }
   }, [setLobbyEnabled]);
+
+  const handleSignalTriageToggle = useCallback(async (enabled) => {
+    try {
+      await setSignalTriageEnabled(enabled);
+    } catch {
+      // signalTriageError is set by the hook
+    }
+  }, [setSignalTriageEnabled]);
 
   const handlePickNamespace = useCallback((nextNamespaceId) => {
     if (!onSwitchNamespace) return;
@@ -825,6 +837,14 @@ export function NamespaceSettings({
           saving: lobbySaving,
           error: lobbyError,
           onToggle: handleLobbyToggle,
+        }),
+        React.createElement(SettingToggleRow, {
+          label: 'Signal triage',
+          subtitle: 'off: signals are logged and skipped',
+          enabled: signalTriageEnabled,
+          saving: signalTriageSaving,
+          error: signalTriageError,
+          onToggle: handleSignalTriageToggle,
         }),
 
         // Column headers

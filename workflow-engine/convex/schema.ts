@@ -15,6 +15,10 @@ export default defineSchema({
     reflectionsEnabled: v.optional(v.boolean()),
     // Standing Slipgate lobby notification is opt-in per namespace (default off)
     lobbyEnabled: v.optional(v.boolean()),
+    // The signals brake: triage runs and escalation threads are opt-in per
+    // namespace (default off). The door logs either way.
+    // @see docs/project/spec/mental-model.md#mm-signals
+    signalTriageEnabled: v.optional(v.boolean()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
@@ -309,7 +313,8 @@ export default defineSchema({
       v.literal("pending"), // waiting for a batch
       v.literal("batched"), // riding in a batch that has not finished
       v.literal("noted"),
-      v.literal("failed") // rode its allowed runs and got no note
+      v.literal("failed"), // rode its allowed runs and got no note
+      v.literal("skipped") // arrived, or was still waiting, while triage was off; never rides
     )),
     batchId: v.optional(v.id("signalBatches")), // the last batch it rode in
     triageAttempts: v.optional(v.number()),

@@ -247,11 +247,11 @@ function CC3BrandingHeader({ onToggleCollapse }) {
   );
 }
 
-function IntrospectionSidebarButton({ onOpenIntrospection }) {
-  if (!onOpenIntrospection) return null;
+function IntrospectionSidebarButton({ onOpenIntrospection, onOpenSignals }) {
+  if (!onOpenIntrospection && !onOpenSignals) return null;
 
   return React.createElement('div', { className: 'introspection-sidebar-nav' },
-    React.createElement('button', {
+    onOpenIntrospection && React.createElement('button', {
       type: 'button',
       className: 'q-btn q-btn--sm q-btn--slime introspection-sidebar-nav__button',
       onClick: onOpenIntrospection,
@@ -259,7 +259,17 @@ function IntrospectionSidebarButton({ onOpenIntrospection }) {
       'aria-label': 'Open reflection introspection'
     },
       React.createElement(QIcon, { name: 'eye', size: 16, color: 'currentColor' }),
-      'REFLECTIONS DASH'
+      'REFLECTIONS'
+    ),
+    onOpenSignals && React.createElement('button', {
+      type: 'button',
+      className: 'q-btn q-btn--sm q-btn--teleport introspection-sidebar-nav__button',
+      onClick: onOpenSignals,
+      title: 'Open the signals log',
+      'aria-label': 'Open the signals log'
+    },
+      React.createElement(QIcon, { name: 'horn', size: 16, color: 'currentColor' }),
+      'SIGNALS'
     )
   );
 }
@@ -277,7 +287,8 @@ function MobileChatHeader({
   paneOpen,
   onUpdateMode,
   sending,
-  onOpenIntrospection
+  onOpenIntrospection,
+  onOpenSignals
 }) {
   return React.createElement('header', {
     className: 'mobile-chat-header'
@@ -385,6 +396,19 @@ function MobileChatHeader({
           color: 'currentColor'
         })
       ),
+      onOpenSignals && React.createElement('button', {
+        type: 'button',
+        onClick: onOpenSignals,
+        className: 'mobile-header-btn',
+        'aria-label': 'Open the signals log',
+        title: 'Signals log'
+      },
+        React.createElement(QIcon, {
+          name: 'horn',
+          size: 16,
+          color: 'currentColor'
+        })
+      ),
       // Compact mode toggle
       React.createElement(ModeToggle, {
         mode: thread?.mode || 'jam',
@@ -405,7 +429,7 @@ function MobileChatHeader({
  * @param {Array} props.namespaces - All namespace objects from parent (for filter + map)
  * @param {Object} props.responsive - Responsive mode info (optional, for WP-5)
  */
-export function ChatPanel({ namespaces, responsive, mobileBackTrigger, onOpenIntrospection }) {
+export function ChatPanel({ namespaces, responsive, mobileBackTrigger, onOpenIntrospection, onOpenSignals }) {
   const confirm = useConfirm();
   const [selectedThreadId, setSelectedThreadId] = useState(() => {
     try { return new URLSearchParams(window.location.search).get('thread'); } catch { return null; }
@@ -1226,7 +1250,8 @@ export function ChatPanel({ namespaces, responsive, mobileBackTrigger, onOpenInt
       paneOpen: paneOpen,
       onUpdateMode: handleUpdateMode,
       sending: sending || isProcessing,
-      onOpenIntrospection: onOpenIntrospection
+      onOpenIntrospection: onOpenIntrospection,
+      onOpenSignals: onOpenSignals
     }),
 
     // WP-5: Mobile threads overlay
@@ -1303,6 +1328,20 @@ export function ChatPanel({ namespaces, responsive, mobileBackTrigger, onOpenInt
         },
           React.createElement(QIcon, { name: 'eye', size: 18, color: 'currentColor' })
         ),
+        onOpenSignals && React.createElement('button', {
+          type: 'button',
+          onClick: onOpenSignals,
+          className: 'p-2 transition-colors flex-shrink-0 chat-panel-new-btn signals-collapsed-btn',
+          style: {
+            backgroundColor: 'rgba(96, 64, 160, 0.16)',
+            color: 'var(--q-teleport-bright)',
+            borderRadius: 0
+          },
+          title: 'Signals log',
+          'aria-label': 'Signals log'
+        },
+          React.createElement(QIcon, { name: 'horn', size: 18, color: 'currentColor' })
+        ),
 
         // Scrollable Thread Icons
         React.createElement('div', {
@@ -1328,7 +1367,8 @@ export function ChatPanel({ namespaces, responsive, mobileBackTrigger, onOpenInt
           onToggleCollapse: handleToggleThreadsPane
         }),
         React.createElement(IntrospectionSidebarButton, {
-          onOpenIntrospection: onOpenIntrospection
+          onOpenIntrospection: onOpenIntrospection,
+          onOpenSignals: onOpenSignals
         }),
         // ChatSidebar content (without its own header)
         // WP-5: Pass namespace filter props and namespaceMap for cross-namespace view
