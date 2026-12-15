@@ -18,15 +18,19 @@ npx tsx .agents/tools/workflow/signals/cli.ts show <signalId>
 # Download one attachment. Only when the file matters: most are signature banners and tracking images.
 npx tsx .agents/tools/workflow/signals/cli.ts attachment <signalId> <attachmentId> --out /tmp/signals/<filename>
 
-# Write your note onto the signal
-npx tsx .agents/tools/workflow/signals/cli.ts note <signalId> --file - <<'NOTE'
+# Write your note onto the signal, and say whether it needs a person
+npx tsx .agents/tools/workflow/signals/cli.ts note <signalId> --needs-person <yes|no> --file - <<'NOTE'
 ...
 NOTE
 ```
 
 ## The note
 
-A few plain sentences: what it is, who it is really from, what in this project it touches, and whether it looks like it needs a person. If several signals are about the same thing, say so in each. Every signal below gets exactly one note.
+A few plain sentences: what it is, who it is really from, and what in this project it touches. If several signals are about the same thing, say so in each. Every signal below gets exactly one note.
+
+## Does it need a person?
+
+Every note carries a yes or a no. Say **yes** when someone is waiting on an answer, something looks broken, or there is a decision only the project's owner can make. Say **no** for noise, receipts, tests and anything that only informs.
 
 ## Signals
 

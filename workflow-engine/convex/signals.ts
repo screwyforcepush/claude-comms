@@ -17,11 +17,20 @@ import {
   resolveJobType,
 } from "./lib/harnessDefaults";
 import {
+  ESCALATION_STALE_MS,
+  ESCALATION_TITLE,
+  SIGNAL_VIEW_DEFAULT_DAYS,
+  SIGNAL_VIEW_DEFAULT_LIMIT,
+  SIGNAL_VIEW_MAX_CHARS,
+  SIGNAL_VIEW_MAX_LIMIT,
   TRIAGE_NOTE_MAX_CHARS,
   TRIAGE_QUIET_MS,
+  awaitsThread,
   batchTake,
+  composeEscalationMessage,
   settleDueAt,
   signalDigest,
+  signalHeadline,
   sourceNameRefusal,
   unnotedAfterRun,
 } from "./lib/signals";
@@ -81,20 +90,42 @@ export const record = internalMutation({
   },
 });
 
+/**
+ * The log as a reader sees it: newest first, open rows from the recent past
+ * unless asked otherwise, one headline per row. The full row is `get`.
+ */
 export const list = query({
   args: {
     password: v.string(),
     namespaceId: v.id("namespaces"),
     limit: v.optional(v.number()),
+    days: v.optional(v.number()),
+    includeClosed: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     requirePassword(args);
-    const limit = Math.min(Math.max(args.limit ?? 20, 1), 100);
-    return await ctx.db
+    const limit = Math.min(Math.max(args.limit ?? SIGNAL_VIEW_DEFAULT_LIMIT, 1), SIGNAL_VIEW_MAX_LIMIT);
+    const since = Date.now() - Math.max(args.days ?? SIGNAL_VIEW_DEFAULT_DAYS, 0) * 24 * 60 * 60 * 1000;
+    const rows = [];
+    let chars = 0;
+    let cutShort = false;
+    for await (const signal of ctx.db
       .query("signals")
-      .withIndex("by_namespace_created", (q) => q.eq("namespaceId", args.namespaceId))
-      .order("desc")
-      .take(limit);
+      .withIndex("by_namespace_created", (q) =>
+        q.eq("namespaceId", args.namespaceId).gte("createdAt", since)
+      )
+      .order("desc")) {
+      if (rows.length >= limit) break;
+      chars += signal.payload.length;
+      if (chars > SIGNAL_VIEW_MAX_CHARS && rows.length > 0) {
+        cutShort = true;
+        break;
+      }
+      if (signal.closedAt !== undefined && !args.includeClosed) continue;
+      const { payload, ...row } = signal;
+      rows.push({ ...row, headline: signalHeadline(signal) });
+    }
+    return { rows, cutShort };
   },
 });
 
@@ -342,6 +373,10 @@ async function finishBatch(
       }));
     await ctx.scheduler.runAfter(0, internal.signals.settle, { batchId: nextId });
   }
+  // The run is over, so every row it noted has its answer: the burst is whole.
+  await ctx.scheduler.runAfter(0, internal.signals.drainEscalations, {
+    namespaceId: batch.namespaceId,
+  });
   return true;
 }
 
@@ -458,6 +493,8 @@ export const note = mutation({
     namespaceId: v.id("namespaces"),
     id: v.string(),
     note: v.string(),
+    /** Triage's answer to "does this need a person?". Asked for with every note. */
+    needsPerson: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     requirePassword(args);
@@ -465,6 +502,12 @@ export const note = mutation({
     const signal = id ? await ctx.db.get(id) : null;
     if (!id || !signal || signal.namespaceId !== args.namespaceId) {
       return { ok: false as const, error: `No signal ${args.id} in this namespace` };
+    }
+    if (args.needsPerson === undefined) {
+      return {
+        ok: false as const,
+        error: "Say whether this signal needs a person: add --needs-person yes or --needs-person no",
+      };
     }
     const text = args.note.trim();
     if (!text) return { ok: false as const, error: "The note is empty" };
@@ -474,7 +517,177 @@ export const note = mutation({
         error: `The note is ${text.length} characters; the limit is ${TRIAGE_NOTE_MAX_CHARS}`,
       };
     }
-    await ctx.db.patch(id, { note: text, notedAt: Date.now(), triage: "noted" });
+    await ctx.db.patch(id, {
+      note: text,
+      notedAt: Date.now(),
+      triage: "noted",
+      needsPerson: args.needsPerson,
+      escalation: awaitsThread({ ...signal, needsPerson: args.needsPerson }) ? "waiting" : undefined,
+    });
+    return { ok: true as const };
+  },
+});
+
+// ── Escalation: a yes waits until a thread claims it ────────────────────────
+// @see docs/project/spec/mental-model.md#mm-signals
+
+/** True while a Steward job the engine started for a signal has not reported. */
+async function escalationInFlight(ctx: MutationCtx, namespaceId: Id<"namespaces">) {
+  const freshSince = Date.now() - ESCALATION_STALE_MS;
+  for (const status of ["pending", "running"] as const) {
+    const jobs = await ctx.db
+      .query("chatJobs")
+      .withIndex("by_namespace_status", (q) => q.eq("namespaceId", namespaceId).eq("status", status))
+      .collect();
+    for (const job of jobs) {
+      if (job.createdAt < freshSince) continue;
+      try {
+        if (JSON.parse(job.context).isSignalEscalation === true) return true;
+      } catch {
+        // an unreadable context is not ours
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Open a thread for the oldest yes nobody has claimed, one at a time. The
+ * engine does this, never the unit that read the outsider's text. Called when
+ * a triage run ends and when the Steward job of the previous thread ends, so
+ * the queue drains thread by thread and each Steward sees what the last claimed.
+ */
+export const drainEscalations = internalMutation({
+  args: { namespaceId: v.id("namespaces") },
+  handler: async (ctx, args) => {
+    if (await escalationInFlight(ctx, args.namespaceId)) return;
+    const next = await ctx.db
+      .query("signals")
+      .withIndex("by_namespace_escalation", (q) =>
+        q.eq("namespaceId", args.namespaceId).eq("escalation", "waiting")
+      )
+      .first();
+    if (!next) return;
+
+    const now = Date.now();
+    const content = composeEscalationMessage(next._id);
+    const threadId = await ctx.db.insert("chatThreads", {
+      namespaceId: args.namespaceId,
+      title: ESCALATION_TITLE,
+      mode: "jam",
+      openedForSignal: next._id,
+      latestMessageAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+    // Claimed as the thread opens, not when its job ends: a Steward that fails
+    // must not send the same signal round again.
+    await ctx.db.patch(next._id, { claimedBy: threadId, claimedAt: now, escalation: undefined });
+    await ctx.db.insert("chatMessages", { threadId, role: "user", content, createdAt: now });
+
+    const ns = await ctx.db.get(args.namespaceId);
+    let entry: HarnessModelEntry = DEFAULT_HARNESS_DEFAULTS.default;
+    try {
+      const defaults = ns?.harnessDefaults
+        ? parseHarnessDefaults(ns.harnessDefaults)
+        : DEFAULT_HARNESS_DEFAULTS;
+      const resolved = resolveJobType(defaults, "chat");
+      entry = Array.isArray(resolved) ? resolved[0] : resolved;
+    } catch {
+      // A broken config must not strand the queue; fall back to the default harness.
+    }
+    // No session yet, so the Steward gets its ordinary first-message prompt.
+    await ctx.db.insert("chatJobs", {
+      threadId,
+      namespaceId: args.namespaceId,
+      harness: entry.harness,
+      model: entry.model,
+      context: JSON.stringify({
+        threadId,
+        namespaceId: args.namespaceId,
+        mode: "jam",
+        effectivePromptMode: "jam",
+        latestUserMessage: content,
+        forkSession: false,
+        isThreadFork: false,
+        isGuardianEvaluation: false,
+        isCompletionSummary: false,
+        isSignalEscalation: true,
+      }),
+      status: "pending",
+      createdAt: now,
+    });
+  },
+});
+
+async function threadInNamespace(ctx: MutationCtx, namespaceId: Id<"namespaces">, raw: string) {
+  const threadId = ctx.db.normalizeId("chatThreads", raw);
+  const thread = threadId ? await ctx.db.get(threadId) : null;
+  return thread && thread.namespaceId === namespaceId ? thread._id : null;
+}
+
+/** A thread takes a signal on. Any row may be claimed, whatever triage said of it. */
+export const claim = mutation({
+  args: {
+    password: v.string(),
+    namespaceId: v.id("namespaces"),
+    id: v.string(),
+    threadId: v.string(),
+  },
+  handler: async (ctx, args) => {
+    requirePassword(args);
+    const id = ctx.db.normalizeId("signals", args.id);
+    const signal = id ? await ctx.db.get(id) : null;
+    if (!id || !signal || signal.namespaceId !== args.namespaceId) {
+      return { ok: false as const, error: `No signal ${args.id} in this namespace` };
+    }
+    const threadId = await threadInNamespace(ctx, args.namespaceId, args.threadId);
+    if (!threadId) return { ok: false as const, error: `No thread ${args.threadId} in this namespace` };
+    if (signal.claimedBy && signal.claimedBy !== threadId) {
+      return {
+        ok: false as const,
+        error: `Signal ${args.id} is already claimed by thread ${signal.claimedBy}. Read that thread's messages for context.`,
+      };
+    }
+    if (signal.claimedBy !== threadId) {
+      await ctx.db.patch(id, { claimedBy: threadId, claimedAt: Date.now(), escalation: undefined });
+    }
+    return { ok: true as const };
+  },
+});
+
+/** The user has decided what to do about a signal, including nothing. */
+export const close = mutation({
+  args: {
+    password: v.string(),
+    namespaceId: v.id("namespaces"),
+    id: v.string(),
+    /** The thread closing it, when one is; it takes the signal on if nobody has. */
+    threadId: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    requirePassword(args);
+    const id = ctx.db.normalizeId("signals", args.id);
+    const signal = id ? await ctx.db.get(id) : null;
+    if (!id || !signal || signal.namespaceId !== args.namespaceId) {
+      return { ok: false as const, error: `No signal ${args.id} in this namespace` };
+    }
+    const update: Record<string, any> = { closedAt: signal.closedAt ?? Date.now(), escalation: undefined };
+    if (args.threadId !== undefined) {
+      const threadId = await threadInNamespace(ctx, args.namespaceId, args.threadId);
+      if (!threadId) return { ok: false as const, error: `No thread ${args.threadId} in this namespace` };
+      if (signal.claimedBy && signal.claimedBy !== threadId) {
+        return {
+          ok: false as const,
+          error: `Signal ${args.id} belongs to thread ${signal.claimedBy}; only that thread closes it.`,
+        };
+      }
+      if (!signal.claimedBy) {
+        update.claimedBy = threadId;
+        update.claimedAt = Date.now();
+      }
+    }
+    await ctx.db.patch(id, update);
     return { ok: true as const };
   },
 });

@@ -1,5 +1,7 @@
 import { v } from "convex/values";
-import { mutation, query } from "./_generated/server";
+import { internal } from "./_generated/api";
+import { Id } from "./_generated/dataModel";
+import { MutationCtx, mutation, query } from "./_generated/server";
 import { requirePassword } from "./auth";
 import {
   DEFAULT_HARNESS_DEFAULTS,
@@ -15,6 +17,24 @@ import { renderAttachmentsBlock } from "./lib/attachments";
  * Chat jobs are processed by the runner but don't create assignments.
  * They use session resume for conversation continuity within a thread.
  */
+
+/**
+ * A Steward job the engine started for a signal has ended, however it ended:
+ * let the next unclaimed signal have its thread.
+ * @see docs/project/spec/mental-model.md#mm-signals
+ */
+async function afterSignalEscalation(ctx: MutationCtx, id: Id<"chatJobs">) {
+  const job = await ctx.db.get(id);
+  if (!job) return;
+  try {
+    if (JSON.parse(job.context).isSignalEscalation !== true) return;
+  } catch {
+    return;
+  }
+  await ctx.scheduler.runAfter(0, internal.signals.drainEscalations, {
+    namespaceId: job.namespaceId,
+  });
+}
 
 /**
  * Trigger a chat job for a thread
@@ -161,6 +181,7 @@ export const complete = mutation({
     if (args.lastEventAt !== undefined) update.lastEventAt = args.lastEventAt;
     if (args.exitForced !== undefined) update.exitForced = args.exitForced;
     await ctx.db.patch(args.id, update);
+    await afterSignalEscalation(ctx, args.id);
   },
 });
 
@@ -191,6 +212,7 @@ export const fail = mutation({
     if (args.lastEventAt !== undefined) update.lastEventAt = args.lastEventAt;
     if (args.exitForced !== undefined) update.exitForced = args.exitForced;
     await ctx.db.patch(args.id, update);
+    await afterSignalEscalation(ctx, args.id);
   },
 });
 

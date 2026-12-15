@@ -243,6 +243,9 @@ export default defineSchema({
     // The complement of a fork — no session is carried; the new Steward reads
     // the source thread's scrollback by pointer and plays back intent.
     handedOverFrom: v.optional(v.id("chatThreads")),
+    // Opened by the engine for a signal triage said needs a person; the
+    // signal that triggered it. @see docs/project/spec/mental-model.md#mm-signals
+    openedForSignal: v.optional(v.id("signals")),
     // Files the Steward staged mid-turn; swept onto its next assistant message.
     // @see docs/project/spec/mental-model.md#mm-message-attachments
     stagedAttachments: v.optional(v.array(v.object({
@@ -312,10 +315,19 @@ export default defineSchema({
     triageAttempts: v.optional(v.number()),
     note: v.optional(v.string()), // the first glance, written by the triage agent
     notedAt: v.optional(v.number()),
+    // Escalation: triage's answer to "does this need a person?", the thread
+    // that took the signal on, and the user's decision closing it.
+    needsPerson: v.optional(v.boolean()),
+    // Set while a yes has no thread; the queue the engine drains oldest first.
+    escalation: v.optional(v.literal("waiting")),
+    claimedBy: v.optional(v.id("chatThreads")),
+    claimedAt: v.optional(v.number()),
+    closedAt: v.optional(v.number()),
   })
     .index("by_namespace_created", ["namespaceId", "createdAt"])
     .index("by_source_dedupe", ["source", "dedupeKey"])
     .index("by_namespace_triage", ["namespaceId", "triage", "createdAt"])
+    .index("by_namespace_escalation", ["namespaceId", "escalation", "createdAt"])
     .index("by_batch", ["batchId"]),
 
   // One triage wake: the signals that arrived together, handed to the
