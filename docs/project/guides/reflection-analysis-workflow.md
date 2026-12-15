@@ -31,8 +31,6 @@ npx tsx .agents/tools/workflow/introspection/dump-reflections-v2.ts \
 
 Writes every V2 row across every namespace to one file. Use this when you need to look at painPoints for cluster disambiguation (step 3) — `inventory` only gives counts.
 
-(V1 has its own parallel CLI: `dump-reflections.ts`. Use V2 for current-shape work; V1 only for historical analysis.)
-
 ### 2. Inventory
 
 ```bash

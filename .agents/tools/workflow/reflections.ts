@@ -18,15 +18,10 @@ interface Config {
   password: string;
 }
 
-const ANCHOR_KEYS = new Set([
-  "assignmentMatchedWork",
-  "projectStateClean",
-  "followedConventions",
-  "docsSufficient",
-]);
-
-function classifyRubric(key: string): "anchor" | "risk" {
-  return ANCHOR_KEYS.has(key) ? "anchor" : "risk";
+interface ReflectionItem {
+  keywords: string[];
+  painPoint: string;
+  suggestion: string;
 }
 
 interface ParsedArgs {
@@ -60,7 +55,7 @@ Common options:
   --json               Emit raw JSON
 
 recent options:
-  --full               Include critique, alternativeApproach, improvements
+  --full               Include the narrative and each item's painPoint + suggestion
 
 dump options:
   --out <dir>          Output directory (default: $TMPDIR/reflections-<iso-stamp>/)
@@ -71,10 +66,10 @@ Recommended analysis workflow:
   re-querying. summarize / coverage / gaps print readouts; dump is for ad-hoc analysis.
 
   Files written by dump:
-    reflections.ndjson  full reflection rows (rubric, keywords, critique, etc.)
+    reflections.ndjson  full reflection rows (narrative, items[], keywords, rubric)
     gaps.ndjson         terminal jobs missing reflections + skipReason
     jobs.ndjson         joined job rows incl. prompt, result, assignment.northStar
-    meta.json           window, coverage snapshot, observed anchor/risk rubric keys
+    meta.json           window, coverage snapshot, observed rubric keys
 
 Examples:
   npx tsx .agents/tools/workflow/reflections.ts coverage --last 50
@@ -82,20 +77,22 @@ Examples:
   npx tsx .agents/tools/workflow/reflections.ts summarize --last 20
   npx tsx .agents/tools/workflow/reflections.ts dump --last 100
 
-  # Ad-hoc: per-jobtype risk rubric breakdown
+  # Ad-hoc: per-jobtype rubric breakdown (rubric keys are friction-presence checks)
   cat \$DUMP/reflections.ndjson | python3 -c "
   import json, sys
-  ANCHOR = {'assignmentMatchedWork','projectStateClean','followedConventions','docsSufficient'}
   buckets = {}
   for line in sys.stdin:
       r = json.loads(line)
-      b = buckets.setdefault(r['jobType'], {'n':0,'risk':{}})
+      b = buckets.setdefault(r['jobType'], {'n':0,'fired':{}})
       b['n'] += 1
       for k,v in r['rubric'].items():
-          if k not in ANCHOR and v:
-              b['risk'][k] = b['risk'].get(k,0)+1
+          if v:
+              b['fired'][k] = b['fired'].get(k,0)+1
   print(buckets)
   "
+
+Reads the current (V2) reflection rows for this namespace. For every namespace in
+one file, use introspection/dump-reflections-v2.ts.
 `);
 }
 
@@ -186,7 +183,7 @@ function printJson(value: unknown): void {
 
 async function coverage(flags: Record<string, string | boolean>): Promise<void> {
   const nsId = await namespaceId();
-  const result = await client.query(api.reflections.coverageRate, {
+  const result = await client.query(api.reflectionsV2.coverageRate, {
     ...commonQueryArgs(flags, 25),
     namespaceId: nsId,
   });
@@ -203,9 +200,16 @@ async function coverage(flags: Record<string, string | boolean>): Promise<void> 
   }
 }
 
+function printItems(items: ReflectionItem[], indent: string): void {
+  for (const item of items) {
+    console.log(`${indent}- [${item.keywords.join(", ")}] ${item.painPoint}`);
+    console.log(`${indent}  suggestion: ${item.suggestion}`);
+  }
+}
+
 async function recent(flags: Record<string, string | boolean>): Promise<void> {
   const nsId = await namespaceId();
-  const result = await client.query(api.reflections.recent, {
+  const result = await client.query(api.reflectionsV2.recent, {
     ...commonQueryArgs(flags, 10),
     namespaceId: nsId,
   });
@@ -218,21 +222,22 @@ async function recent(flags: Record<string, string | boolean>): Promise<void> {
   const full = Boolean(flags.full);
   for (const row of result.page) {
     console.log(`${date(row.createdAt)} ${row.jobType}/${row.harness} ${row.jobId}`);
-    console.log(`  ${row.description}`);
+    const items = row.items as ReflectionItem[];
     if (row.keywords.length > 0) {
       console.log(`  keywords: ${row.keywords.join(", ")}`);
     }
     if (full) {
-      console.log(`  critique: ${row.critique}`);
-      console.log(`  alternative: ${row.alternativeApproach}`);
-      console.log(`  improvements: ${row.improvements}`);
+      console.log(`  narrative: ${row.narrative}`);
+      printItems(items, "  ");
+    } else {
+      for (const item of items) console.log(`  - ${item.painPoint}`);
     }
   }
 }
 
 async function gaps(flags: Record<string, string | boolean>): Promise<void> {
   const nsId = await namespaceId();
-  const result = await client.query(api.reflections.gaps, {
+  const result = await client.query(api.reflectionsV2.gaps, {
     ...commonQueryArgs(flags, 25),
     namespaceId: nsId,
   });
@@ -263,25 +268,20 @@ function sortedCounts(map: Map<string, number>): Array<[string, number]> {
 
 async function summarize(flags: Record<string, string | boolean>): Promise<void> {
   const nsId = await namespaceId();
-  const result = await client.query(api.reflections.recent, {
+  const result = await client.query(api.reflectionsV2.recent, {
     ...commonQueryArgs(flags, 25),
     namespaceId: nsId,
   });
 
   const keywords = new Map<string, number>();
-  const anchorYes = new Map<string, number>();
-  const anchorNo = new Map<string, number>();
-  const riskYes = new Map<string, number>();
-  const riskNo = new Map<string, number>();
+  const rubricYes = new Map<string, number>();
   const byJobType = new Map<string, number>();
 
   for (const row of result.page) {
     increment(byJobType, row.jobType);
     for (const keyword of row.keywords) increment(keywords, keyword);
     for (const [key, value] of Object.entries(row.rubric)) {
-      const kind = classifyRubric(key);
-      if (kind === "anchor") increment(value ? anchorYes : anchorNo, key);
-      else increment(value ? riskYes : riskNo, key);
+      if (value) increment(rubricYes, key);
     }
   }
 
@@ -289,10 +289,7 @@ async function summarize(flags: Record<string, string | boolean>): Promise<void>
     rows: result.page.length,
     byJobType: sortedCounts(byJobType),
     keywords: sortedCounts(keywords),
-    anchorYes: sortedCounts(anchorYes),
-    anchorNo: sortedCounts(anchorNo),
-    riskYes: sortedCounts(riskYes),
-    riskNo: sortedCounts(riskNo),
+    rubricYes: sortedCounts(rubricYes),
   };
 
   if (flags.json) {
@@ -305,14 +302,8 @@ async function summarize(flags: Record<string, string | boolean>): Promise<void>
   for (const [key, count] of summary.byJobType) console.log(`  ${key}: ${count}`);
   console.log("Keywords:");
   for (const [key, count] of summary.keywords) console.log(`  ${key}: ${count}`);
-  console.log("Anchor TRUE (good signal):");
-  for (const [key, count] of summary.anchorYes) console.log(`  ${key}: ${count}`);
-  if (summary.anchorNo.length > 0) {
-    console.log("Anchor FALSE (anchor failed):");
-    for (const [key, count] of summary.anchorNo) console.log(`  ${key}: ${count}`);
-  }
-  console.log("Risk TRUE (friction signal):");
-  for (const [key, count] of summary.riskYes) console.log(`  ${key}: ${count}`);
+  console.log("Rubric TRUE (friction present):");
+  for (const [key, count] of summary.rubricYes) console.log(`  ${key}: ${count}`);
 }
 
 async function dump(flags: Record<string, string | boolean>): Promise<void> {
@@ -320,9 +311,9 @@ async function dump(flags: Record<string, string | boolean>): Promise<void> {
   const baseArgs = { ...commonQueryArgs(flags, 100), namespaceId: nsId };
 
   const [coverageResult, recentResult, gapsResult] = await Promise.all([
-    client.query(api.reflections.coverageRate, baseArgs),
-    client.query(api.reflections.recent, baseArgs),
-    client.query(api.reflections.gaps, baseArgs),
+    client.query(api.reflectionsV2.coverageRate, baseArgs),
+    client.query(api.reflectionsV2.recent, baseArgs),
+    client.query(api.reflectionsV2.gaps, baseArgs),
   ]);
 
   const reflections = recentResult.page as Array<Record<string, unknown>>;
@@ -374,12 +365,6 @@ async function dump(flags: Record<string, string | boolean>): Promise<void> {
       observedRubricKeys.add(key);
     }
   }
-  const anchorObserved: string[] = [];
-  const riskObserved: string[] = [];
-  for (const key of observedRubricKeys) {
-    if (classifyRubric(key) === "anchor") anchorObserved.push(key);
-    else riskObserved.push(key);
-  }
 
   const meta = {
     generatedAt: new Date().toISOString(),
@@ -397,11 +382,7 @@ async function dump(flags: Record<string, string | boolean>): Promise<void> {
       failedJobFetches: failedJobIds.length,
     },
     coverage: coverageResult,
-    rubricKeys: {
-      anchor: anchorObserved.sort(),
-      risk: riskObserved.sort(),
-      anchorReference: [...ANCHOR_KEYS].sort(),
-    },
+    rubricKeys: [...observedRubricKeys].sort(),
     failedJobIds,
     files: {
       reflections: "reflections.ndjson",
@@ -425,7 +406,7 @@ async function dump(flags: Record<string, string | boolean>): Promise<void> {
 async function job(flags: Record<string, string | boolean>, positional: string[]): Promise<void> {
   const jobId = positional[0];
   if (!jobId) fail("job command requires <jobId>");
-  const result = await client.query(api.reflections.byJob, {
+  const result = await client.query(api.reflectionsV2.byJob, {
     password: config.password,
     jobId,
   });
@@ -439,11 +420,10 @@ async function job(flags: Record<string, string | boolean>, positional: string[]
     return;
   }
   console.log(`${date(result.createdAt)} ${result.jobType}/${result.harness} ${result.jobId}`);
-  console.log(`description: ${result.description}`);
   console.log(`keywords: ${result.keywords.join(", ")}`);
-  console.log(`critique:\n${result.critique}`);
-  console.log(`alternative:\n${result.alternativeApproach}`);
-  console.log(`improvements:\n${result.improvements}`);
+  console.log(`narrative:\n${result.narrative}`);
+  console.log("items:");
+  printItems(result.items as ReflectionItem[], "  ");
 }
 
 async function main(): Promise<void> {

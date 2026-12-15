@@ -14,14 +14,11 @@ Don't run this for one-off agent errors with clear local cause — read the refl
 
 ### 1. Get a fresh dump of reflections
 
-The introspection CLIs write all reflections to a JSON file. Use V2 if the agents in question are recent.
+The introspection CLI writes all reflections to a JSON file.
 
 ```bash
 npx tsx .agents/tools/workflow/introspection/dump-reflections-v2.ts \
   --output /tmp/reflections-v2-dump.json
-# Or V1 for older agents:
-npx tsx .agents/tools/workflow/introspection/dump-reflections.ts \
-  --output /tmp/reflections-v1-dump.json
 ```
 
 ### 2. Find the agent by partial-id and pull metadata

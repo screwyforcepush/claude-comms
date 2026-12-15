@@ -484,12 +484,9 @@ V2 capture shape:
 
 ### V2 Rollout Strategy (Cutover, Not Migration)
 
-V1 has active client deployments writing in. Cutover, not in-place migration:
+A capture-shape change is a cutover, never an in-place migration: the new shape gets its own table, and each client moves at the user's pace, so there is no moment where a trailing client's writes break.
 
-- **New Convex table `reflectionsV2`** with the V2 shape. V1 `reflections` stays alive.
-- **Client roll-out at user's pace** — V1 keeps working until each client is patched. No moment where V1 writes break.
-- **V1 data remains queryable** for analysis until the user decides to migrate-or-drop. Optionality preserved.
-- **V2 introspection tooling lives separately** (e.g. `keywords-inventory-v2.ts`, `keywords-normalize-v2.ts`); V1 tooling stays intact for the dual-life window.
+Tooling follows the writers. Once the last client has moved, the old shape is a frozen archive: its rows are kept until the user decides to migrate or drop them, but nothing reads them day to day. A read tool left pointing at the archive answers "nothing new" without failing, which reads as a dead pipeline, so the old tools retire when the old writes stop. V1 is in that state now.
 
 ### RubricV2 — Greenfield, Evidence-Based, Framing-Led
 
@@ -518,7 +515,7 @@ V1 rubric was authored blind. Several questions are too broad to be answered wit
 
 ### Reflection Data Dump Utility
 
-`.agents/tools/workflow/introspection/dump-reflections.ts` writes all V1 reflection rows from all namespaces to a single JSON file. Feeds analysis assignments without making them invoke the introspection CLI.
+`.agents/tools/workflow/introspection/dump-reflections-v2.ts` writes all reflection rows from all namespaces to a single JSON file. Feeds analysis assignments without making them invoke the introspection CLI.
 
 ### Steward Analysis Workflow
 
@@ -564,12 +561,10 @@ The V2 capture cutover lands in a small set of files:
 
 **Deploy order matters.** Convex schema + reflectionsV2 module deploy FIRST; only after that succeeds does the local CLI flip to write V2. This way, a reflection firing during the work uses the old CLI writing to V1 (still healthy). New reflections only land in V2 after the CLI flip.
 
-Other clients keep writing to V1 from their pinned SHAs. V1 inventory/normalize tooling stays intact for the dual-life window.
-
 **Read-side cutover (follow-on).** Once the local CLI flips, this engine's reflections become invisible until the read surfaces catch up. The read-side cutover is hard (no parallel V1 view in the UI) and lands in:
 
 - `workflow-engine/ui/js/components/introspection/IntrospectionDashboard.js` — swap `api.reflections.*` → `api.reflectionsV2.*`; replace V1 anchor/risk rubric label maps with rubricV2 keys + phrasings; replace ReflectionDetail prose-bucket rendering (description/critique/alternativeApproach/improvements) with narrative + items[] rendering
-- `.agents/tools/workflow/introspection/dump-reflections-v2.ts`, `keywords-inventory-v2.ts`, `keywords-normalize-v2.ts` — new files alongside the V1 ones (V1 introspection CLIs preserved untouched for the dual-life window, mirroring the convex module pattern)
+- `.agents/tools/workflow/introspection/dump-reflections-v2.ts`, `keywords-inventory-v2.ts`, `keywords-normalize-v2.ts` — the V2 introspection CLIs
 
 The dashboard's anchor/risk visual split is a V1 artifact — rubricV2 is greenfield as a friction-presence detector with no anchor counterpart, so the cutover collapses to a single rubric surface unless a deliberate cluster-based partition is introduced.
 
@@ -577,8 +572,8 @@ The dashboard's anchor/risk visual split is a V1 artifact — rubricV2 is greenf
 `api.reflectionsV2.*` exclusively (hard cutover — no V1 toggle). Anchor/risk
 visual split collapsed into a single rubric surface because rubricV2 has no
 anchor counterpart. New V2 introspection CLIs (`dump-reflections-v2.ts`,
-`keywords-inventory-v2.ts`, `keywords-normalize-v2.ts`) ship alongside the
-V1 ones; V1 introspection tooling preserved for the dual-life window.
+`keywords-inventory-v2.ts`, `keywords-normalize-v2.ts`) are the only
+introspection CLIs; the V1 ones retired once no client wrote V1.
 
 ## Open Questions
 
@@ -586,4 +581,4 @@ V1 ones; V1 introspection tooling preserved for the dual-life window.
 - **Cross-namespace reflection access for the claude-comms Steward.** Per-namespace isolation is the default, but tooling friction signal lands in *every* namespace's reflections because tooling is upstream from here. Decide whether to amend the isolation principle for this Steward only, or keep it case-by-case.
 - **UI JavaScript is unlinted (parked backlog).** `workflow-engine/ui/js/` has no eslint config or type-check; the validate `build` gate's `node --check` is its *only* syntax guard (it exists precisely because a buildless static-deploy syntax error would white-screen prod uncaught). Giving the UI a real eslint pass would be strictly stronger and let the build gate shrink to file-presence + JSON-parse checks. Deferred deliberately — it's new coverage scope, not validate-CLI scope, and first-time-linting a legacy tree balloons. Revisit only if UI JS breakage recurs.
 - ~~**Rubric question rework.**~~ Resolved: greenfield rubricV2 via analysis assignment (see §RubricV2 — Greenfield, Evidence-Based). Will ship together with the items+narrative shape change.
-- ~~**Rollout timing for keyword-linked items.**~~ Resolved: new `reflectionsV2` table, client-by-client cutover at user's pace, V1 data preserved (see §V2 Rollout Strategy).
+- ~~**Rollout timing for keyword-linked items.**~~ Resolved: new `reflectionsV2` table, client-by-client cutover at user's pace, V1 data preserved as an archive (see §V2 Rollout Strategy).
