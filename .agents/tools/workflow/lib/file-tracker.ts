@@ -32,8 +32,35 @@ import { tmpdir } from "os";
 
 export type TimeoutReason = "idle_timeout" | "max_duration";
 
+/**
+ * Which Convex record a job directory belongs to. A restarted runner reads it
+ * to know where an orphan's result is owed. Absent on files written before
+ * the field existed, which were only ever reconciled as assignment jobs.
+ */
+export type JobKind = "job" | "chat" | "triage";
+
+export function orphanKind(status: { kind?: JobKind }): JobKind {
+  return status.kind ?? "job";
+}
+
+/**
+ * What a restarted runner owes an orphan, given what Convex already holds.
+ * - forget: Convex has no such record; close the file so it is not rescanned.
+ * - sync: Convex already has the outcome; only the file is behind.
+ * - adopt: the process is still working; pick it back up.
+ * - finalize: the process is gone; report whatever its log holds.
+ */
+export type OrphanAction = "forget" | "sync" | "adopt" | "finalize";
+
+export function planOrphan(recordStatus: string | null | undefined, pidAlive: boolean): OrphanAction {
+  if (!recordStatus) return "forget";
+  if (recordStatus === "complete" || recordStatus === "failed") return "sync";
+  return pidAlive ? "adopt" : "finalize";
+}
+
 export interface FileJobStatus {
   job_id: string;
+  kind?: JobKind;
   harness: string;
   agent_id: string | null;
   pid: number | null;
@@ -189,10 +216,12 @@ export function findOrphanedJobs(): Array<{
 export function createFileJobStatus(
   jobId: string,
   harness: string,
-  pid: number
+  pid: number,
+  kind: JobKind = "job"
 ): FileJobStatus {
   return {
     job_id: jobId,
+    kind,
     harness,
     agent_id: jobId,
     pid,
@@ -253,9 +282,9 @@ export class JobTracker {
   private status: FileJobStatus;
   private paths: JobPaths;
 
-  constructor(jobId: string, harness: string, pid: number) {
+  constructor(jobId: string, harness: string, pid: number, kind: JobKind = "job") {
     this.paths = ensureJobDir(jobId);
-    this.status = createFileJobStatus(jobId, harness, pid);
+    this.status = createFileJobStatus(jobId, harness, pid, kind);
     this.status.logs = this.paths.logPath;
     this.writeStatus();
   }

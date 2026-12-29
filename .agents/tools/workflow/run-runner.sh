@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Auto-restarting wrapper for the workflow runner daemon.
-# Usage: nohup bash .agents/tools/workflow/run-runner.sh > /dev/null 2>&1 &
+# Start or restart it with: bash .agents/tools/workflow/restart-runner.sh
 
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
-# Prevent "nested session" errors when the runner spawns Claude Code subprocesses.                                                                                                                                                
-# This var is inherited if the runner was started from within a Claude Code session.                                                                                                                                                     
-unset CLAUDECODE                                                                                                                                                                                                                  
-    
+# The runner's environment is the host's, not the launching shell's: this
+# resolves the Claude login and drops an agent session's inherited variables
+# (including CLAUDECODE, which would make spawned Claude jobs refuse to nest).
+. ./runner-env.sh
+
 while true; do
   echo "[$(date -u -Iseconds)] Runner starting..." >> /tmp/runner.log
   npx tsx runner.ts >> /tmp/runner.log 2>&1

@@ -42,14 +42,14 @@ import { type ChainGroup, type GuardianCheckpoint } from "./lib/guardian-checkpo
 import { decidePmCompletion } from "./lib/pm-completion.js";
 
 // Harness executor (file-based event streaming for crash resilience)
-import { HarnessExecutor, Harness, OrphanInfo, removeLegacyAgyHookEntry } from "./lib/harness-executor.js";
+import { HarnessExecutor, Harness, OrphanInfo, ExecutionCallbacks, removeLegacyAgyHookEntry } from "./lib/harness-executor.js";
 import { resolveClaudeBashTimeoutMs } from "./lib/claude-runtime.js";
 
 // Harness defaults (namespace-scoped harness+model config)
 import { HarnessDefaults, resolveJobType, DEFAULT_HARNESS_DEFAULTS } from "./lib/harness-defaults.js";
 
 // File tracker utilities for orphan reconciliation
-import { writeJobStatus, utcNowIso, TimeoutReason } from "./lib/file-tracker.js";
+import { writeJobStatus, utcNowIso, orphanKind, planOrphan, TimeoutReason } from "./lib/file-tracker.js";
 
 // Stream metrics extraction
 import {
@@ -842,31 +842,17 @@ async function processQueue(readyJobs: ReadyJob[]): Promise<void> {
   }
 }
 
-// Chat job execution (separate from assignment jobs, uses HarnessExecutor)
-async function executeChatJob(chatJob: ChatJob): Promise<void> {
-  const jobId = chatJob._id;
-  console.log(`[${jobId}] Starting chat job (${chatJob.harness})`);
-
-  const chatContext = parseChatContext(chatJob.context);
-  if (!chatContext) {
-    console.error(`[${jobId}] Invalid chat context, failing job`);
-    await client!.mutation(api.chatJobs.fail, {
-      password: config.password,
-      id: jobId,
-      result: "Invalid chat context provided",
-    });
-    return;
-  }
-
-  const promptType = determinePromptType(chatContext);
-  const prompt = buildChatPrompt(chatContext, config.namespace);
-  const resumeInfo = chatContext.claudeSessionId
-    ? ` (resuming session ${chatContext.claudeSessionId.slice(0, 8)}...)`
-    : " (new session)";
-  console.log(`[${jobId}] Chat mode: ${chatContext.mode}, prompt: ${promptType}, thread: ${chatContext.threadId}${resumeInfo}`);
-
-  await client!.mutation(api.chatJobs.start, { password: config.password, id: jobId, prompt });
-
+/**
+ * Where a chat job's outcome is owed: the chat job record, the thread's reply,
+ * its session and its notification. One definition, so a chat adopted after a
+ * runner restart ends exactly like one that ran start to finish.
+ * @see docs/project/spec/mental-model.md#mm-self-surgery
+ */
+function chatJobCallbacks(
+  jobId: string,
+  harness: Harness,
+  chatContext: ChatJobContext
+): ExecutionCallbacks {
   const metrics = createMetricsState();
 
   const flushMetrics = async (): Promise<void> => {
@@ -920,10 +906,130 @@ async function executeChatJob(chatJob: ChatJob): Promise<void> {
     metrics.heartbeat = null;
   };
 
+  return {
+    onEvent: (event) => {
+      recordMetricsEvent(harness, event, metrics);
+      ensureHeartbeat();
+    },
+    onComplete: async (result, sessionId, exitForced) => {
+      stopHeartbeat();
+      try {
+        await client!.mutation(api.chatJobs.complete, {
+          password: config.password,
+          id: jobId,
+          result,
+          toolCallCount: metrics.toolCallCount,
+          subagentCount: metrics.subagentCount,
+          totalTokens: metrics.totalTokens ?? undefined,
+          lastEventAt: metrics.lastEventAt ?? undefined,
+          exitForced: exitForced || undefined,
+        });
+        const pressureLine = metrics.contextPressure != null
+          ? formatContextPressure(metrics.contextPressure)
+          : undefined;
+        const forceKillLine = exitForced
+          ? "Background processes were force-killed. Tell me to nohup if persistence is desired."
+          : undefined;
+        const hint = [pressureLine, forceKillLine].filter(Boolean).join(" ") || undefined;
+        await saveChatResponse(chatContext.threadId, result, { hint });
+        if (sessionId) {
+          // Route session save: guardian mode saves to per-assignment map
+          // One thread, one session: every mode saves to the thread session.
+          // @see docs/project/spec/mental-model.md#mm-one-thread-one-session
+          await saveSessionId(chatContext.threadId, sessionId);
+        }
+        if (!chatContext.isGuardianEvaluation && !chatContext.isCompletionSummary && !chatContext.isBlockAssessment) {
+          await saveLastPromptMode(chatContext.threadId, chatContext.effectivePromptMode);
+        }
+      } catch (e) {
+        console.error(`[${jobId}] Error in onComplete:`, e);
+        try {
+          await saveChatResponse(chatContext.threadId,
+            `I completed processing but encountered a system error saving the result. Please check the logs.`
+          );
+        } catch {
+          // Ignore - best effort
+        }
+      }
+    },
+    onFail: async (reason, partialResult, exitForced) => {
+      stopHeartbeat();
+      const wasKilled = killedJobIds.delete(jobId);
+      const effectiveReason = wasKilled ? "Killed by user" : reason;
+      try {
+        await client!.mutation(api.chatJobs.fail, {
+          password: config.password,
+          id: jobId,
+          result: partialResult || effectiveReason,
+          toolCallCount: metrics.toolCallCount,
+          subagentCount: metrics.subagentCount,
+          totalTokens: metrics.totalTokens ?? undefined,
+          lastEventAt: metrics.lastEventAt ?? undefined,
+          exitForced: exitForced || undefined,
+        });
+        await saveChatResponse(
+          chatContext.threadId,
+          partialResult || "",
+          { hint: wasKilled ? "Killed by user." : `Agent failed (${reason}). Partial response shown above.`, failed: true }
+        );
+      } catch (e) {
+        console.error(`[${jobId}] Error in onFail:`, e);
+      }
+    },
+    onTimeout: async (partialResult, _sessionId, reason) => {
+      stopHeartbeat();
+      try {
+        await client!.mutation(api.chatJobs.fail, {
+          password: config.password,
+          id: jobId,
+          result: `${describeTimeout(reason)}. Partial result:\n${partialResult}`,
+          toolCallCount: metrics.toolCallCount,
+          subagentCount: metrics.subagentCount,
+          totalTokens: metrics.totalTokens ?? undefined,
+          lastEventAt: metrics.lastEventAt ?? undefined,
+        });
+        await saveChatResponse(
+          chatContext.threadId,
+          partialResult || "",
+          { hint: describeTimeoutForChat(reason), failed: true }
+        );
+      } catch (e) {
+        console.error(`[${jobId}] Error in onTimeout:`, e);
+      }
+    },
+  };
+}
+
+// Chat job execution (separate from assignment jobs, uses HarnessExecutor)
+async function executeChatJob(chatJob: ChatJob): Promise<void> {
+  const jobId = chatJob._id;
+  console.log(`[${jobId}] Starting chat job (${chatJob.harness})`);
+
+  const chatContext = parseChatContext(chatJob.context);
+  if (!chatContext) {
+    console.error(`[${jobId}] Invalid chat context, failing job`);
+    await client!.mutation(api.chatJobs.fail, {
+      password: config.password,
+      id: jobId,
+      result: "Invalid chat context provided",
+    });
+    return;
+  }
+
+  const promptType = determinePromptType(chatContext);
+  const prompt = buildChatPrompt(chatContext, config.namespace);
+  const resumeInfo = chatContext.claudeSessionId
+    ? ` (resuming session ${chatContext.claudeSessionId.slice(0, 8)}...)`
+    : " (new session)";
+  console.log(`[${jobId}] Chat mode: ${chatContext.mode}, prompt: ${promptType}, thread: ${chatContext.threadId}${resumeInfo}`);
+
+  await client!.mutation(api.chatJobs.start, { password: config.password, id: jobId, prompt });
+
   // Execute via HarnessExecutor (file-based streaming, crash-resilient)
   executor.execute(
     {
       jobId,
+      kind: "chat",
       harness: chatJob.harness as Harness,
       prompt,
       model: chatJob.model || undefined,
@@ -934,98 +1040,7 @@ async function executeChatJob(chatJob: ChatJob): Promise<void> {
         WORKFLOW_NAMESPACE_ID: chatContext.namespaceId,
       },
     },
-    {
-      onEvent: (event) => {
-        recordMetricsEvent(chatJob.harness as Harness, event, metrics);
-        ensureHeartbeat();
-      },
-      onComplete: async (result, sessionId, exitForced) => {
-        stopHeartbeat();
-        try {
-          await client!.mutation(api.chatJobs.complete, {
-            password: config.password,
-            id: jobId,
-            result,
-            toolCallCount: metrics.toolCallCount,
-            subagentCount: metrics.subagentCount,
-            totalTokens: metrics.totalTokens ?? undefined,
-            lastEventAt: metrics.lastEventAt ?? undefined,
-            exitForced: exitForced || undefined,
-          });
-          const pressureLine = metrics.contextPressure != null
-            ? formatContextPressure(metrics.contextPressure)
-            : undefined;
-          const forceKillLine = exitForced
-            ? "Background processes were force-killed. Tell me to nohup if persistence is desired."
-            : undefined;
-          const hint = [pressureLine, forceKillLine].filter(Boolean).join(" ") || undefined;
-          await saveChatResponse(chatContext.threadId, result, { hint });
-          if (sessionId) {
-            // Route session save: guardian mode saves to per-assignment map
-            // One thread, one session: every mode saves to the thread session.
-            // @see docs/project/spec/mental-model.md#mm-one-thread-one-session
-            await saveSessionId(chatContext.threadId, sessionId);
-          }
-          if (!chatContext.isGuardianEvaluation && !chatContext.isCompletionSummary && !chatContext.isBlockAssessment) {
-            await saveLastPromptMode(chatContext.threadId, chatContext.effectivePromptMode);
-          }
-        } catch (e) {
-          console.error(`[${jobId}] Error in onComplete:`, e);
-          try {
-            await saveChatResponse(chatContext.threadId,
-              `I completed processing but encountered a system error saving the result. Please check the logs.`
-            );
-          } catch {
-            // Ignore - best effort
-          }
-        }
-      },
-      onFail: async (reason, partialResult, exitForced) => {
-        stopHeartbeat();
-        const wasKilled = killedJobIds.delete(jobId);
-        const effectiveReason = wasKilled ? "Killed by user" : reason;
-        try {
-          await client!.mutation(api.chatJobs.fail, {
-            password: config.password,
-            id: jobId,
-            result: partialResult || effectiveReason,
-            toolCallCount: metrics.toolCallCount,
-            subagentCount: metrics.subagentCount,
-            totalTokens: metrics.totalTokens ?? undefined,
-            lastEventAt: metrics.lastEventAt ?? undefined,
-            exitForced: exitForced || undefined,
-          });
-          await saveChatResponse(
-            chatContext.threadId,
-            partialResult || "",
-            { hint: wasKilled ? "Killed by user." : `Agent failed (${reason}). Partial response shown above.`, failed: true }
-          );
-        } catch (e) {
-          console.error(`[${jobId}] Error in onFail:`, e);
-        }
-      },
-      onTimeout: async (partialResult, _sessionId, reason) => {
-        stopHeartbeat();
-        try {
-          await client!.mutation(api.chatJobs.fail, {
-            password: config.password,
-            id: jobId,
-            result: `${describeTimeout(reason)}. Partial result:\n${partialResult}`,
-            toolCallCount: metrics.toolCallCount,
-            subagentCount: metrics.subagentCount,
-            totalTokens: metrics.totalTokens ?? undefined,
-            lastEventAt: metrics.lastEventAt ?? undefined,
-          });
-          await saveChatResponse(
-            chatContext.threadId,
-            partialResult || "",
-            { hint: describeTimeoutForChat(reason), failed: true }
-          );
-        } catch (e) {
-          console.error(`[${jobId}] Error in onTimeout:`, e);
-        }
-      },
-    }
+    chatJobCallbacks(jobId, chatJob.harness as Harness, chatContext)
   );
 }
 
@@ -1085,6 +1100,7 @@ async function executeTriageBatch({ batch, signals }: ReadySignalBatch): Promise
   executor.execute(
     {
       jobId: batchId,
+      kind: "triage",
       harness: batch.harness,
       prompt,
       model: batch.model || undefined,
@@ -1151,8 +1167,84 @@ async function reconcileAllOrphans(): Promise<void> {
   }
 }
 
+function closeOrphanFile(orphan: OrphanInfo, status: "complete" | "error", reason: string): void {
+  orphan.status.status = status;
+  orphan.status.status_reason = reason;
+  orphan.status.end_time = utcNowIso();
+  writeJobStatus(orphan.paths.statusPath, orphan.status);
+}
+
+// A chat orphan owes its thread a reply. Alive, it is adopted and ends like any
+// chat job. Dead, its log is replayed: a finished reply is posted, an
+// unfinished one fails out loud so the thread is never left silent.
+async function reconcileChatOrphan(orphan: OrphanInfo): Promise<void> {
+  const { jobId } = orphan;
+  const chatJob: ChatJob | null = await client!.query(api.chatJobs.get, {
+    password: config.password,
+    id: jobId as any,
+  });
+
+  const action = planOrphan(chatJob?.status, orphan.pidAlive);
+  if (action === "forget") {
+    console.log(`[Reconcile] ${jobId}: chat job not found in Convex, skipping`);
+    closeOrphanFile(orphan, "error", "not_found_in_convex");
+    return;
+  }
+  if (action === "sync") {
+    console.log(`[Reconcile] ${jobId}: chat job already ${chatJob!.status} in Convex, syncing file status`);
+    closeOrphanFile(orphan, chatJob!.status === "complete" ? "complete" : "error", `synced_from_convex_${chatJob!.status}`);
+    return;
+  }
+
+  const chatContext = parseChatContext(chatJob!.context);
+  if (!chatContext) {
+    console.error(`[Reconcile] ${jobId}: invalid chat context, failing job`);
+    await client!.mutation(api.chatJobs.fail, {
+      password: config.password,
+      id: jobId,
+      result: "Invalid chat context provided",
+    });
+    closeOrphanFile(orphan, "error", "invalid_chat_context");
+    return;
+  }
+
+  const callbacks = chatJobCallbacks(jobId, chatJob!.harness as Harness, chatContext);
+
+  if (action === "adopt") {
+    console.log(`[Reconcile] ${jobId}: chat PID ${orphan.status.pid} alive, adopting`);
+    executor.adoptOrphan(orphan, callbacks);
+    return;
+  }
+
+  console.log(`[Reconcile] ${jobId}: chat PID ${orphan.status.pid} dead, finalizing`);
+  const result = await executor.finalizeDeadOrphan(orphan);
+  if (result.isComplete) {
+    await callbacks.onComplete(result.result || "", result.sessionId, false);
+  } else {
+    await callbacks.onFail("runner restarted mid-reply", result.result, false, result.sessionId);
+  }
+}
+
 async function reconcileOneOrphan(orphan: OrphanInfo): Promise<void> {
   const { jobId } = orphan;
+  const kind = orphanKind(orphan.status);
+
+  if (kind === "chat") {
+    await reconcileChatOrphan(orphan);
+    return;
+  }
+
+  if (kind === "triage") {
+    // The engine's own lease fails a batch it has not heard back from, so a
+    // dead run needs nothing from here. A live one is left to finish unheard.
+    if (orphan.pidAlive) {
+      console.log(`[Reconcile] ${jobId}: triage PID ${orphan.status.pid} alive, leaving it to the engine's lease`);
+    } else {
+      console.log(`[Reconcile] ${jobId}: triage run dead, leaving it to the engine's lease`);
+      closeOrphanFile(orphan, "error", "orphaned_interrupted");
+    }
+    return;
+  }
 
   // 1. Check Convex state — if already terminal, sync file status and skip
   const jobData = await client!.query(api.jobs.getWithGroup, {
@@ -1396,8 +1488,9 @@ function cleanup() {
   unsubscribeSignalBatches?.();
   unsubscribeSignalBatches = null;
 
-  // Kill all active jobs via executor
-  executor.killAll();
+  // Jobs are left running on purpose: they write to their own log files, and
+  // the next runner adopts them. Stopping the runner never stops its jobs.
+  // @see docs/project/spec/mental-model.md#mm-self-surgery
 
   client?.close();
   client = null;

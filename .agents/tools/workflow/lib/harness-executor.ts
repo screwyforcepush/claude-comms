@@ -30,6 +30,7 @@ import { fileURLToPath } from "url";
 
 import {
   JobTracker,
+  JobKind,
   FileJobStatus,
   JobPaths,
   TimeoutReason,
@@ -111,6 +112,8 @@ export interface ExecutorConfig {
 
 export interface ExecuteOptions {
   jobId: string;
+  /** Which Convex record this run reports to. Recorded so a restarted runner can adopt it. */
+  kind?: JobKind;
   harness: Harness;
   prompt: string;
   /** Model to pass to harness CLI */
@@ -471,7 +474,7 @@ export class HarnessExecutor {
     const pid = child.pid || 0;
 
     // 5. Create tracker (this also writes initial status.json)
-    const tracker = new JobTracker(jobId, harness, pid);
+    const tracker = new JobTracker(jobId, harness, pid, options.kind);
 
     // 6. Create stream handler
     const handler = createStreamHandler(harness);
@@ -758,7 +761,7 @@ export class HarnessExecutor {
     child.stdin?.end(prompt, "utf-8");
 
     const pid = child.pid || 0;
-    const tracker = new JobTracker(jobId, "claude", pid);
+    const tracker = new JobTracker(jobId, "claude", pid, options.kind);
     const handler = createStreamHandler("claude");
     const tailer = new LogTailer(paths.logPath, 0, {
       pollIntervalMs: this.config.pollIntervalMs,
@@ -1317,19 +1320,5 @@ export class HarnessExecutor {
       },
       getTracker: () => job.tracker,
     };
-  }
-
-  /**
-   * Kill all active jobs (for shutdown)
-   */
-  killAll(): void {
-    for (const [jobId, job] of this.activeJobs) {
-      console.log(`[Executor] Killing job ${jobId}`);
-      clearTimeout(job.timeout);
-      if (job.pidPoll) clearInterval(job.pidPoll);
-      job.tailer.stop();
-      job.child.kill("SIGTERM");
-    }
-    this.activeJobs.clear();
   }
 }

@@ -4,35 +4,17 @@ description: Use only if specifically requested by user. Update existing cc3 cli
 ---
 Update the workflow runner client with latest changes from upstream.
 
-## Step 1: Stop the runner
+The runner stays up until the last step. Everything that can fail (the pull, the CLI installs, the login check) happens first, so a failure leaves a working runner behind. This command is safe to run from a Steward's chat thread: the runner it replaces leaves that chat job running and the new runner adopts it.
 
-Kill the wrapper and runner processes. SIGTERM does not reliably kill the `npm exec → tsx → node` tree (npm exec doesn't propagate signals, and runner.ts may trap SIGTERM for graceful shutdown and hang), so try SIGTERM first, then escalate to SIGKILL for any survivors. Any job agents the runner spawned are orphaned and keep running; that is expected.
-
-One character of each pattern is bracketed on purpose: an agent's shell runs this command via `bash -c '...'`, so a plain `pkill -f 'runner.ts'` also matches, and kills, the agent's own shell.
-
-```bash
-pkill -TERM -f 'run-runne[r].sh' 2>/dev/null; pkill -TERM -f 'runner[.]ts' 2>/dev/null
-sleep 3
-pkill -KILL -f 'run-runne[r].sh' 2>/dev/null; pkill -KILL -f 'runner[.]ts' 2>/dev/null
-sleep 1
-```
-
-Verify they're stopped (should print only `---done---`):
-```bash
-ps aux | grep -E 'runner\.ts|run-runner\.sh' | grep -v grep; echo '---done---'
-```
-
-If any processes remain after the SIGKILL pass, something external is respawning them — investigate before proceeding.
-
-## Step 2: Pull latest changes
+## Step 1: Pull latest changes
 
 ```bash
 npx claude-comms
 ```
 
-This pulls the latest client files from upstream.
+This pulls the latest client files from upstream, including this command and the restart script used in Step 4. The running runner keeps the code it already loaded.
 
-## Step 3: Sync Codex custom agents
+## Step 2: Sync Codex custom agents
 
 Regenerate Codex custom agent TOML files from Claude agent definitions:
 
@@ -40,7 +22,7 @@ Regenerate Codex custom agent TOML files from Claude agent definitions:
 node .agents/tools/workflow/sync-codex-agents.mjs
 ```
 
-## Step 4: Update global CLI tools
+## Step 3: Update global CLI tools
 
 Update the same Node/npm install the runner uses. Run npm as the current user first; use sudo only if the global prefix is not writable by you. Under NVM, bare `sudo npm` usually resolves to a different Node and prefix, so it updates a copy the runner never runs.
 
@@ -51,25 +33,22 @@ npm install -g @openai/codex@latest @anthropic-ai/claude-code@latest
 curl -fsSL https://antigravity.google/cli/install.sh | bash
 ```
 
-## Step 5: Restart the runner
-
-Verify that PATH selects the updated Claude and that it supports the runner's required flag before starting the runner. `claude --version` short-circuits argument parsing and passes on any binary, so check the help text instead. Stop and repair the install if this fails.
+## Step 4: Restart the runner
 
 ```bash
-command -v claude
-claude --version
-claude --help | grep -q -- '--permission-prompts' || { echo 'claude too old for runner (no --permission-prompts)'; exit 1; }
+bash .agents/tools/workflow/restart-runner.sh
 ```
 
-```bash
-nohup bash .agents/tools/workflow/run-runner.sh > /dev/null 2>&1 &
-```
+The script checks the Claude CLI and its login with a live request, in the environment the runner will get. It then stops the old runner, confirms it is gone, starts the new one detached from your shell, and waits for it to connect. Read its last lines for the verdict:
 
-Verify it started: `tail -20 /tmp/runner.log`
+- `RUNNER UP` — done. If you are a chat job, it also confirms the new runner adopted you; your reply will post normally.
+- `PREFLIGHT FAILED` — the old runner was not touched. Fix what it names (an expired login needs the user: see "Claude login for the runner" in `/cc3-client`) and run the script again.
+- `NOT RESTARTED: other jobs are in flight` — the old runner was not touched. Do not work around this. Tell the user which jobs are running and stop here; the update is applied on disk and takes effect at the next restart.
+- `RUNNER DID NOT COME UP` — there is no runner. Read the log lines it prints, fix the cause and run the script again. Do not end your turn before a runner is up: without one, nothing you say reaches the user.
 
-## Step 6: Commit the client update
+## Step 5: Commit the client update
 
-The update has likely changed files in the working tree — typically `.agents/` (including the regenerated Codex agent TOMLs from Step 3), `.claude/commands/`, and `CLAUDE.md`. Review `git status` and commit everything the update touched.
+The update has likely changed files in the working tree — typically `.agents/` (including the regenerated Codex agent TOMLs from Step 2), `.claude/commands/`, and `CLAUDE.md`. Review `git status` and commit everything the update touched.
 
 For the commit message, read `engineVersion` from `.agents/engine-manifest.json` and reference it, e.g. `chore: update claude-comms client to <engineVersion>`.
 

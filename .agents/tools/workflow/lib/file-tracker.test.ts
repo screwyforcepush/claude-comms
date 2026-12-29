@@ -9,7 +9,7 @@ import assert from "node:assert";
 import { rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { JobTracker } from "./file-tracker.js";
+import { JobTracker, orphanKind, planOrphan, readJobStatus } from "./file-tracker.js";
 
 // ============================================================================
 // JobTracker tests - the high-level API that matters
@@ -83,5 +83,32 @@ describe("JobTracker", () => {
     t4.timeout("max_duration");
     assert.strictEqual(t4.getStatus().status, "timeout");
     assert.strictEqual(t4.getStatus().status_reason, "max_duration");
+  });
+
+  it("records which Convex record a run reports to, so a restarted runner knows where its result is owed", () => {
+    new JobTracker("kind-chat", "claude", 5, "chat");
+    assert.strictEqual(orphanKind(readJobStatus("kind-chat")!), "chat");
+
+    // Files written before the field existed were only ever assignment jobs.
+    assert.strictEqual(orphanKind({}), "job");
+  });
+});
+
+describe("planOrphan", () => {
+  it("adopts a job whose process outlived the runner, instead of killing or failing it", () => {
+    assert.strictEqual(planOrphan("running", true), "adopt");
+  });
+
+  it("reports from the log when the process is gone", () => {
+    assert.strictEqual(planOrphan("running", false), "finalize");
+  });
+
+  it("never re-reports an outcome Convex already holds, even if the process lingers", () => {
+    assert.strictEqual(planOrphan("complete", true), "sync");
+    assert.strictEqual(planOrphan("failed", false), "sync");
+  });
+
+  it("forgets a job Convex has no record of", () => {
+    assert.strictEqual(planOrphan(null, true), "forget");
   });
 });

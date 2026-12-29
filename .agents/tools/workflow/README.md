@@ -96,8 +96,17 @@ reset windows run to days.
 ### 2. Start the Runner
 
 ```bash
-npx tsx .agents/tools/workflow/runner.ts
+bash .agents/tools/workflow/restart-runner.sh
 ```
+
+Starts the runner under its auto-restart wrapper, or replaces a running one.
+It checks the Claude login with a live request first and refuses while other
+jobs are in flight. Stopping the runner never stops its jobs: a chat job that
+outlives the runner is adopted by the next one, which is what lets a Steward
+run this from its own thread. The wrapper resolves `CLAUDE_CODE_OAUTH_TOKEN`
+from `~/.bashrc` or the container environment (see `runner-env.sh`), so the
+runner comes up the same however it is started. For a bare foreground run,
+`npx tsx .agents/tools/workflow/runner.ts` still works.
 
 The runner subscribes to Convex and executes jobs as they become ready.
 

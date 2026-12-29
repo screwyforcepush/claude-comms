@@ -141,25 +141,22 @@ Inspect this repo's `package.json` scripts (and any CI config), then rewrite the
 Leave the other keys (`pollIntervalMs`, `metaGraceMs`, `staleLockMs`, `timeoutMs`) at their defaults unless you have reason to change them.
 
 
-## Step 3: Start the runner
+## Step 3: Claude login for the runner
 
-Check if a runner or its wrapper is already running first (we do NOT want duplicates):
+A saved `claude` login expires and cannot be renewed unattended, so a runner host needs a long-lived token. Ask the user to run `claude setup-token` in a terminal, then declare `CLAUDE_CODE_OAUTH_TOKEN` in one of these places:
+
+- the container environment (set where the container is defined), or
+- `~/.bashrc`, as an `export` on the first line, above any "return if not interactive" guard.
+
+Do not rely on the shell you are in having it. Claude Code removes this variable from the shells its Bash tool spawns, and those shells read no profile. The runner wrapper resolves the token itself from the two places above, so the runner comes up the same however it is started.
+
+## Step 4: Start the runner
 
 ```bash
-ps aux | grep 'runner.ts\|run-runner.sh' | grep -v grep
+bash .agents/tools/workflow/restart-runner.sh
 ```
 
-If one exists, ask the user if they want to restart it. Kill the wrapper (`run-runner.sh`) first, then the runner (`runner.ts`).
-
-Start the runner via the auto-restart wrapper:
-
-```bash
-nohup bash .agents/tools/workflow/run-runner.sh > /dev/null 2>&1 &
-```
-
-The wrapper script (`run-runner.sh`) automatically restarts the runner if it exits (e.g. from SIGTERM during container recycle). Logs go to `/tmp/runner.log`.
-
-Verify it started: `tail -20 /tmp/runner.log`
+This one script starts the runner or replaces a running one, never leaving two. It checks the Claude CLI and its login with a live request first, refuses if other jobs are in flight, and prints `RUNNER UP` once the runner has connected. The runner runs under an auto-restart wrapper (`run-runner.sh`). Logs go to `/tmp/runner.log`.
 
 **If namespace not found in database:**
 Initialise the namespace
@@ -168,7 +165,7 @@ This creates the namespace in the Convex database if it doesn't already exist:
 cd .agents/tools/workflow && npx tsx init.ts
 ```
 
-## Step 4: Tell the user they're ready
+## Step 5: Tell the user they're ready
 
 The client is now running and listening for jobs in the `<namespace>` namespace.
 
